@@ -16,6 +16,9 @@
 #include <pulse/simple.h>
 
 // local includes
+#ifdef SUNSHINE_BUILD_WEBOS
+  #include "webos/webos.h"
+#endif
 #include "src/config.h"
 #include "src/logging.h"
 #include "src/platform/common.h"
@@ -814,6 +817,9 @@ namespace platf {
   }  // namespace pa
 
   std::unique_ptr<audio_control_t> audio_control() {
+#ifdef SUNSHINE_BUILD_WEBOS
+    return webos::make_audio_control();
+#endif
     if (std::getenv("VIBEPOLLO_MACHINE_HOST")) {
       return std::make_unique<session_audio_control_t>();
     }

@@ -75,6 +75,9 @@ elseif(UNIX)  # Linux
     option(SUNSHINE_CONFIGURE_FLATPAK_MAN
             "Configure manifest file required for Flatpak build. Recommended to use with SUNSHINE_CONFIGURE_ONLY" OFF)
 
+    # LG webOS TV (rooted): libvtcapture + LG hardware H.264 encoder via the vpcap helper
+    option(SUNSHINE_ENABLE_WEBOS "Build for LG webOS TVs (vtcapture + lxvideoenc helper)." OFF)
+
     # Linux capture methods
     option(SUNSHINE_ENABLE_CUDA
             "Enable cuda specific code." ON)

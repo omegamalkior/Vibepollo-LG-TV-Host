@@ -21,7 +21,12 @@ add_subdirectory("${CMAKE_SOURCE_DIR}/third-party/libdisplaydevice")
 
 # libvirtualdisplay
 include(dependencies/libvirtualdisplay_source)
-set(BUILD_VIBESHINE_KWIN_GPU_BRIDGE ON CACHE BOOL
+if(SUNSHINE_ENABLE_WEBOS)
+    set(_vibeshine_kwin_bridge OFF)
+else()
+    set(_vibeshine_kwin_bridge ON)
+endif()
+set(BUILD_VIBESHINE_KWIN_GPU_BRIDGE ${_vibeshine_kwin_bridge} CACHE BOOL
         "Build the bundled libvirtualdisplay KWin GPU-association bridge" FORCE)
 add_subdirectory("${SUNSHINE_LIBVIRTUALDISPLAY_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/third-party/libvirtualdisplay")
 

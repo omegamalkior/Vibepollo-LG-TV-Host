@@ -17,6 +17,9 @@ namespace platf::linux_security {
    * remain permitted for the guarded KMS and priority elevation paths.
    */
   inline bool sanitize_startup_capabilities() noexcept {
+#ifdef SUNSHINE_BUILD_WEBOS
+    return true;
+#endif
     const int entry_errno = errno;
     cap_t original = cap_get_proc();
     cap_t sanitized = cap_init();

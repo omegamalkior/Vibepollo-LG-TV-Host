@@ -1,0 +1,204 @@
+/**
+ * @file src/platform/linux/webos/webos_audio.cpp
+ * @brief webOS audio capture: raw PCM from the TV's ALSA mixer-capture device.
+ *
+ * The TV's own `arecord` (32-bit, vendor ALSA config) reads the device and
+ * pipes S16LE 48 kHz stereo to us; Vibepollo does the Opus encoding.
+ * Device: $VIBEPOLLO_WEBOS_AUDIO_DEV (default hw:1,2 = "MixerCapture").
+ */
+#include "webos.h"
+
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "src/logging.h"
+#include "src/platform/audio.h"
+
+extern char **environ;
+
+using namespace std::literals;
+
+namespace platf::webos {
+
+  namespace {
+    class arecord_mic_t: public mic_t {
+    public:
+      arecord_mic_t(int channels, std::uint32_t sample_rate, std::uint32_t frame_size):
+          channels_ {channels},
+          sample_rate_ {sample_rate},
+          frame_size_ {frame_size} {
+        pcm_.resize(frame_size * 2);
+        start();
+      }
+
+      ~arecord_mic_t() override {
+        stop();
+      }
+
+      capture_e sample(std::vector<float> &frame_buffer) override {
+        const std::size_t want = pcm_.size() * sizeof(std::int16_t);
+        bool have = fd_ >= 0 && read_frame(want);
+        if (!have) {
+          // No device (or it stalled): deliver real-time silence so the stream stays up.
+          std::fill(pcm_.begin(), pcm_.end(), 0);
+          std::this_thread::sleep_for(std::chrono::microseconds {1000000ll * frame_size_ / sample_rate_});
+          if (fd_ < 0 && std::chrono::steady_clock::now() >= retry_at_) {
+            start();
+          }
+        }
+        const std::size_t frames = std::min<std::size_t>(frame_size_, frame_buffer.size() / channels_);
+        std::fill(frame_buffer.begin(), frame_buffer.end(), 0.0f);
+        for (std::size_t i = 0; i < frames; ++i) {
+          const float l = pcm_[i * 2] / 32768.0f;
+          const float r = pcm_[i * 2 + 1] / 32768.0f;
+          if (channels_ == 1) {
+            frame_buffer[i] = (l + r) * 0.5f;
+          } else {
+            // front-left / front-right are the first two channels of every Moonlight layout
+            frame_buffer[i * channels_] = l;
+            frame_buffer[i * channels_ + 1] = r;
+          }
+        }
+        return capture_e::ok;
+      }
+
+    private:
+      bool read_frame(std::size_t want) {
+        auto *p = reinterpret_cast<std::uint8_t *>(pcm_.data());
+        std::size_t got = 0;
+        while (got < want) {
+          pollfd pfd {fd_, POLLIN, 0};
+          int pr = ::poll(&pfd, 1, 500);
+          if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) {
+              continue;
+            }
+            BOOST_LOG(warning) << "webOS audio: capture stalled; restarting arecord"sv;
+            stop();
+            return false;
+          }
+          auto r = ::read(fd_, p + got, want - got);
+          if (r <= 0) {
+            if (r < 0 && errno == EINTR) {
+              continue;
+            }
+            BOOST_LOG(warning) << "webOS audio: arecord ended"sv;
+            stop();
+            return false;
+          }
+          got += (std::size_t) r;
+        }
+        return true;
+      }
+
+      void start() {
+        retry_at_ = std::chrono::steady_clock::now() + 5s;
+        std::string dev = "hw:1,2";
+        if (auto env = std::getenv("VIBEPOLLO_WEBOS_AUDIO_DEV"); env && *env) {
+          dev = env;
+        }
+        if (dev == "none") {
+          return;
+        }
+        int out_pipe[2];
+        if (pipe2(out_pipe, O_CLOEXEC)) {
+          return;
+        }
+        auto rate = std::to_string(sample_rate_);
+        const char *path = "/usr/bin/arecord";
+        std::vector<char *> argv {
+          const_cast<char *>("arecord"), const_cast<char *>("-q"),
+          const_cast<char *>("-D"), dev.data(),
+          const_cast<char *>("-f"), const_cast<char *>("S16_LE"),
+          const_cast<char *>("-r"), rate.data(),
+          const_cast<char *>("-c"), const_cast<char *>("2"),
+          const_cast<char *>("-t"), const_cast<char *>("raw"),
+          const_cast<char *>("--buffer-time=40000"),
+          nullptr
+        };
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
+        posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+        // TV-native binary: must not see our bundled libraries.
+        std::vector<std::string> env_store;
+        for (char **e = environ; e && *e; ++e) {
+          std::string_view kv {*e};
+          if (!kv.starts_with("LD_LIBRARY_PATH=") && !kv.starts_with("LD_PRELOAD=")) {
+            env_store.emplace_back(kv);
+          }
+        }
+        std::vector<char *> envp;
+        for (auto &s : env_store) {
+          envp.push_back(s.data());
+        }
+        envp.push_back(nullptr);
+        pid_t pid;
+        int rc = posix_spawn(&pid, path, &fa, nullptr, argv.data(), envp.data());
+        posix_spawn_file_actions_destroy(&fa);
+        ::close(out_pipe[1]);
+        if (rc != 0) {
+          BOOST_LOG(warning) << "webOS audio: cannot start arecord: "sv << std::strerror(rc);
+          ::close(out_pipe[0]);
+          return;
+        }
+        pid_ = pid;
+        fd_ = out_pipe[0];
+        BOOST_LOG(info) << "webOS audio: capturing "sv << dev << " (S16LE "sv << sample_rate_ << " Hz stereo)"sv;
+      }
+
+      void stop() {
+        if (fd_ >= 0) {
+          ::close(fd_);
+          fd_ = -1;
+        }
+        if (pid_ > 0) {
+          ::kill(pid_, SIGTERM);
+          waitpid(pid_, nullptr, 0);
+          pid_ = -1;
+        }
+      }
+
+      int channels_;
+      std::uint32_t sample_rate_;
+      std::uint32_t frame_size_;
+      std::vector<std::int16_t> pcm_;
+      pid_t pid_ = -1;
+      int fd_ = -1;
+      std::chrono::steady_clock::time_point retry_at_;
+    };
+
+    class audio_control_impl_t: public audio_control_t {
+    public:
+      int set_sink(const std::string &sink) override {
+        return 0;
+      }
+
+      std::unique_ptr<mic_t> microphone(const std::uint8_t *mapping, int channels, std::uint32_t sample_rate, std::uint32_t frame_size, bool continuous, bool host_audio_enabled) override {
+        return std::make_unique<arecord_mic_t>(channels, sample_rate, frame_size);
+      }
+
+      bool is_sink_available(const std::string &sink) override {
+        return true;
+      }
+
+      std::optional<sink_t> sink_info() override {
+        sink_t sink;
+        sink.host = "webos";
+        return sink;
+      }
+    };
+  }  // namespace
+
+  std::unique_ptr<audio_control_t> make_audio_control() {
+    return std::make_unique<audio_control_impl_t>();
+  }
+
+}  // namespace platf::webos

@@ -54,6 +54,9 @@
 // local includes
 #include "graphics.h"
 #include "misc.h"
+#ifdef SUNSHINE_BUILD_WEBOS
+  #include "webos/webos.h"
+#endif
 #include "render_device.h"
 #include "src/platform/common_services.h"
 #include "src/boost_process_shim.h"
@@ -1333,6 +1336,9 @@ namespace platf {
   }
 
   std::vector<std::string> display_names(mem_type_e hwdevice_type) {
+#ifdef SUNSHINE_BUILD_WEBOS
+    return webos::display_names();
+#endif
 #ifdef SUNSHINE_BUILD_GAMESCOPE
     if (sources[source::GAMESCOPE]) {
       // Preserve the session's logical target even if Gamescope discovery now
@@ -1485,6 +1491,9 @@ namespace platf {
     const std::optional<adapter_id_t> &required_adapter
   ) {
     (void) required_adapter;
+#ifdef SUNSHINE_BUILD_WEBOS
+    return webos::make_display(config);
+#endif
     auto display_name = requested_display_name;
 #ifdef __linux__
     display_name = linux_display::backend().capture_target(requested_display_name);
@@ -1601,6 +1610,12 @@ namespace platf {
 
   std::unique_ptr<deinit_t> init() {
     sources.reset();
+#ifdef SUNSHINE_BUILD_WEBOS
+    // LG webOS: capture + encode run in the vpcap helper; no GPU/compositor here.
+    window_system = window_system_e::NONE;
+    BOOST_LOG(info) << "Using LG webOS vtcapture (vpcap helper)"sv;
+    return std::make_unique<deinit_t>();
+#endif
     // enable low latency mode for AMD
     // https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/30039
     set_env("AMD_DEBUG", "lowlatencyenc");

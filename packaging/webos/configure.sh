@@ -1,0 +1,13 @@
+#!/bin/sh
+set -e
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+HERE=$(cd "$(dirname "$0")" && pwd)
+SRC=$(cd "$HERE/../.." && pwd)
+BLD=${BLD:-$SRC/build-webos}
+cmake -S "$SRC" -B "$BLD" -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE="$HERE/aarch64-toolchain.cmake" -DCMAKE_BUILD_TYPE=Release \
+  -DBUILD_TESTS=OFF -DBUILD_DOCS=OFF -DSUNSHINE_ENABLE_WEBOS=ON \
+  -DSUNSHINE_ENABLE_CUDA=OFF -DCUDA_FAIL_ON_MISSING=OFF -DSUNSHINE_ENABLE_DRM=OFF -DSUNSHINE_ENABLE_VAAPI=OFF \
+  -DSUNSHINE_ENABLE_VULKAN=OFF -DSUNSHINE_ENABLE_WAYLAND=OFF -DSUNSHINE_ENABLE_X11=OFF -DSUNSHINE_ENABLE_KWIN=OFF \
+  -DSUNSHINE_ENABLE_PORTAL=OFF -DSUNSHINE_ENABLE_GAMESCOPE=OFF -DSUNSHINE_ENABLE_TRAY=OFF -DSUNSHINE_ENABLE_PYROWAVE=OFF \
+  -DSUNSHINE_ASSETS_DIR=/media/developer/apps/usr/palm/applications/com.omegamalkior.vibepollo/assets -DSUNSHINE_PUBLISHER_NAME=omegamalkior -DSUNSHINE_NPM_EXECUTABLE=/usr/bin/npm "$@"

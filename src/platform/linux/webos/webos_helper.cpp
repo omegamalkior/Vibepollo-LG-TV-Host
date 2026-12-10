@@ -1,0 +1,334 @@
+/**
+ * @file src/platform/linux/webos/webos_helper.cpp
+ * @brief Runs the vpcap helper (TV-native capture + LG hardware H.264 encoder).
+ */
+#include "webos.h"
+
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "src/logging.h"
+
+extern char **environ;
+
+using namespace std::literals;
+
+namespace platf::webos {
+
+  namespace {
+    constexpr std::size_t max_queued_units = 16;
+    constexpr std::uint32_t max_unit_size = 16 * 1024 * 1024;
+
+    bool read_exact(int fd, void *buf, std::size_t n) {
+      auto *p = static_cast<std::uint8_t *>(buf);
+      while (n) {
+        auto r = ::read(fd, p, n);
+        if (r < 0 && errno == EINTR) {
+          continue;
+        }
+        if (r <= 0) {
+          return false;
+        }
+        p += r;
+        n -= (std::size_t) r;
+      }
+      return true;
+    }
+  }  // namespace
+
+  std::string helper_path() {
+    if (auto env = std::getenv("VIBEPOLLO_VPCAP"); env && *env) {
+      return env;
+    }
+    std::error_code ec;
+    auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    if (!ec) {
+      return (exe.parent_path() / "vpcap").string();
+    }
+    return "vpcap";
+  }
+
+  helper_t::helper_t(const helper_params_t &params):
+      params_ {params} {
+  }
+
+  helper_t::~helper_t() {
+    stop();
+  }
+
+  bool helper_t::start() {
+    // request_idr() may write to vpcap after it exited; that must not kill the server.
+    std::signal(SIGPIPE, SIG_IGN);
+    int in_pipe[2], out_pipe[2], err_pipe[2];
+    if (pipe2(in_pipe, O_CLOEXEC) || pipe2(out_pipe, O_CLOEXEC) || pipe2(err_pipe, O_CLOEXEC)) {
+      BOOST_LOG(error) << "webOS: pipe() failed: "sv << std::strerror(errno);
+      return false;
+    }
+
+    const auto path = helper_path();
+    auto w = std::to_string(params_.width), h = std::to_string(params_.height);
+    auto f = std::to_string(params_.framerate), b = std::to_string(params_.bitrate_kbps * 1000);
+    auto d = std::to_string(params_.dump_location);
+    std::vector<char *> argv {
+      const_cast<char *>(path.c_str()),
+      const_cast<char *>("-w"), w.data(),
+      const_cast<char *>("-h"), h.data(),
+      const_cast<char *>("-f"), f.data(),
+      const_cast<char *>("-b"), b.data(),
+      const_cast<char *>("-d"), d.data(),
+      nullptr
+    };
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_pipe[0], 0);
+    posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, err_pipe[1], 2);
+
+    // vpcap is a 32-bit binary that must use the TV's own loader and libraries,
+    // so it must not inherit our bundled-library environment.
+    std::vector<std::string> env_store;
+    for (char **e = environ; e && *e; ++e) {
+      std::string_view kv {*e};
+      if (kv.starts_with("LD_LIBRARY_PATH=") || kv.starts_with("LD_PRELOAD=")) {
+        continue;
+      }
+      env_store.emplace_back(kv);
+    }
+    std::vector<char *> envp;
+    for (auto &s : env_store) {
+      envp.push_back(s.data());
+    }
+    envp.push_back(nullptr);
+
+    pid_t pid;
+    int rc = posix_spawn(&pid, path.c_str(), &fa, nullptr, argv.data(), envp.data());
+    posix_spawn_file_actions_destroy(&fa);
+    ::close(in_pipe[0]);
+    ::close(out_pipe[1]);
+    ::close(err_pipe[1]);
+    if (rc != 0) {
+      BOOST_LOG(error) << "webOS: could not start "sv << path << ": "sv << std::strerror(rc);
+      ::close(in_pipe[1]);
+      ::close(out_pipe[0]);
+      ::close(err_pipe[0]);
+      return false;
+    }
+
+    pid_ = pid;
+    in_fd_ = in_pipe[1];
+    out_fd_ = out_pipe[0];
+    err_fd_ = err_pipe[0];
+    {
+      std::lock_guard lg {mtx_};
+      alive_ = true;
+      queue_.clear();
+    }
+    BOOST_LOG(info) << "webOS: started vpcap (pid "sv << pid_ << ") "sv << params_.width << 'x' << params_.height
+                    << '@' << params_.framerate << ' ' << params_.bitrate_kbps << " kbps"sv;
+    reader_ = std::thread {&helper_t::reader_loop, this};
+    err_reader_ = std::thread {&helper_t::stderr_loop, this};
+    return true;
+  }
+
+  void helper_t::stop() {
+    if (pid_ > 0) {
+      send("Q\n");
+      // Give vpcap a moment to release vtcapture cleanly, then force it.
+      for (int i = 0; i < 50; ++i) {
+        int status;
+        if (waitpid(pid_, &status, WNOHANG) == pid_) {
+          pid_ = -1;
+          break;
+        }
+        std::this_thread::sleep_for(20ms);
+      }
+      if (pid_ > 0) {
+        ::kill(pid_, SIGTERM);
+        for (int i = 0; i < 50 && pid_ > 0; ++i) {
+          int status;
+          if (waitpid(pid_, &status, WNOHANG) == pid_) {
+            pid_ = -1;
+          } else {
+            std::this_thread::sleep_for(20ms);
+          }
+        }
+        if (pid_ > 0) {
+          ::kill(pid_, SIGKILL);
+          waitpid(pid_, nullptr, 0);
+          pid_ = -1;
+        }
+      }
+    }
+    if (in_fd_ >= 0) {
+      ::close(in_fd_);
+      in_fd_ = -1;
+    }
+    if (reader_.joinable()) {
+      reader_.join();
+    }
+    if (err_reader_.joinable()) {
+      err_reader_.join();
+    }
+    if (out_fd_ >= 0) {
+      ::close(out_fd_);
+      out_fd_ = -1;
+    }
+    if (err_fd_ >= 0) {
+      ::close(err_fd_);
+      err_fd_ = -1;
+    }
+    std::lock_guard lg {mtx_};
+    alive_ = false;
+    cv_.notify_all();
+  }
+
+  bool helper_t::running() const {
+    std::lock_guard lg {mtx_};
+    return alive_;
+  }
+
+  bool helper_t::send(const char *line) {
+    if (in_fd_ < 0) {
+      return false;
+    }
+    auto n = std::strlen(line);
+    return ::write(in_fd_, line, n) == (ssize_t) n;
+  }
+
+  void helper_t::request_idr() {
+    send("I\n");
+  }
+
+  void helper_t::reader_loop() {
+    for (;;) {
+      std::uint8_t hdr[20];
+      if (!read_exact(out_fd_, hdr, sizeof hdr)) {
+        break;
+      }
+      if (std::memcmp(hdr, "VPCF", 4) != 0) {
+        BOOST_LOG(error) << "webOS: vpcap output out of sync"sv;
+        break;
+      }
+      std::uint32_t size, flags;
+      std::uint64_t cap_us;
+      std::memcpy(&size, hdr + 4, 4);
+      std::memcpy(&flags, hdr + 8, 4);
+      std::memcpy(&cap_us, hdr + 12, 8);
+      if (size > max_unit_size) {
+        BOOST_LOG(error) << "webOS: oversized access unit ("sv << size << " bytes)"sv;
+        break;
+      }
+      access_unit_t au;
+      au.data.resize(size);
+      if (!read_exact(out_fd_, au.data.data(), size)) {
+        break;
+      }
+      au.idr = flags & 1;
+      // vpcap stamps CLOCK_MONOTONIC, which is what steady_clock uses on Linux.
+      au.captured_at = std::chrono::steady_clock::time_point {std::chrono::microseconds {cap_us}};
+
+      bool ask_idr = false;
+      {
+        std::lock_guard lg {mtx_};
+        if (queue_.size() >= max_queued_units) {
+          // The consumer stalled. Dropping a P-frame breaks the reference chain,
+          // so flush everything and restart from a fresh IDR.
+          queue_.clear();
+          need_idr_ = true;
+          ask_idr = true;
+        }
+        if (need_idr_ && !au.idr) {
+          // Discard until the stream restarts on an IDR.
+        } else {
+          need_idr_ = false;
+          queue_.push_back(std::move(au));
+          ++produced_;
+        }
+      }
+      if (ask_idr) {
+        BOOST_LOG(warning) << "webOS: encoder output backed up; requesting IDR"sv;
+        request_idr();
+      }
+      cv_.notify_all();
+    }
+    std::lock_guard lg {mtx_};
+    alive_ = false;
+    cv_.notify_all();
+  }
+
+  void helper_t::stderr_loop() {
+    std::string line;
+    char buf[512];
+    for (;;) {
+      auto r = ::read(err_fd_, buf, sizeof buf);
+      if (r < 0 && errno == EINTR) {
+        continue;
+      }
+      if (r <= 0) {
+        break;
+      }
+      for (ssize_t i = 0; i < r; ++i) {
+        if (buf[i] == '\n') {
+          // vendor libraries print a lot of noise prefixed with '['; keep ours.
+          if (line.starts_with("[vpcap]")) {
+            int w, h;
+            if (std::sscanf(line.c_str(), "[vpcap] READY %dx%d", &w, &h) == 2) {
+              stream_width_ = w;
+              stream_height_ = h;
+            }
+            BOOST_LOG(info) << "webOS: "sv << line;
+          } else if (!line.empty()) {
+            BOOST_LOG(verbose) << "webOS vendor: "sv << line;
+          }
+          line.clear();
+        } else if (line.size() < 2048) {
+          line.push_back(buf[i]);
+        }
+      }
+    }
+  }
+
+  bool helper_t::wait_available(std::chrono::milliseconds timeout) {
+    std::unique_lock ul {mtx_};
+    return cv_.wait_for(ul, timeout, [this] {
+      return !queue_.empty() || !alive_;
+    }) && !queue_.empty();
+  }
+
+  bool helper_t::pop(access_unit_t &out, std::chrono::milliseconds timeout) {
+    std::unique_lock ul {mtx_};
+    if (!cv_.wait_for(ul, timeout, [this] {
+          return !queue_.empty() || !alive_;
+        })) {
+      return false;
+    }
+    if (queue_.empty()) {
+      return false;
+    }
+    out = std::move(queue_.front());
+    queue_.pop_front();
+    return true;
+  }
+
+  std::uint64_t helper_t::wait_produced(std::uint64_t seen, std::chrono::milliseconds timeout) {
+    std::unique_lock ul {mtx_};
+    cv_.wait_for(ul, timeout, [&] {
+      return produced_ > seen || !alive_;
+    });
+    return produced_;
+  }
+
+  std::size_t helper_t::queued() const {
+    std::lock_guard lg {mtx_};
+    return queue_.size();
+  }
+
+}  // namespace platf::webos

@@ -1,0 +1,12 @@
+{
+  "id": "com.omegamalkior.vibepollo",
+  "version": "0.1.0",
+  "vendor": "omegamalkior",
+  "type": "web",
+  "main": "index.html",
+  "title": "Vibepollo Host",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "bgColor": "#101418",
+  "appDescription": "Stream this TV's screen to Moonlight clients (Vibepollo / Sunshine host for rooted LG webOS)."
+}

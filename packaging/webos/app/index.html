@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Vibepollo Host</title>
+<style>
+body{background:#101418;color:#e8edf2;font-family:sans-serif;font-size:30px;margin:60px}
+h1{font-size:48px;margin:0 0 20px}pre{background:#1b222a;padding:20px;border-radius:10px;font-size:24px;white-space:pre-wrap}
+button{font-size:30px;padding:16px 32px;margin:10px 16px 10px 0;border-radius:10px;border:0;background:#2f81f7;color:#fff}
+button:focus{outline:4px solid #fff}.dim{color:#9aa7b4;font-size:24px}
+</style></head><body>
+<h1>Vibepollo Host</h1>
+<div class="dim">Streams this TV's screen to Moonlight. In Moonlight choose "Add PC" and enter this TV's IP address. Pair and configure from a PC browser at https://&lt;TV IP&gt;:47990</div>
+<p><button id="start">Start + autostart at boot</button><button id="stop">Stop</button><button id="remove">Remove autostart</button></p>
+<pre id="out">Checking…</pre>
+<script>
+var SH = '/media/developer/apps/usr/palm/applications/com.omegamalkior.vibepollo/vibepollo.sh';
+function exec(cmd, cb) {
+  var req = new XMLHttpRequest();
+  var bridge = new (window.PalmServiceBridge || window.WebOSServiceBridge)();
+  bridge.onservicecallback = function (msg) { try { cb(JSON.parse(msg)); } catch (e) { cb({error: String(e)}); } };
+  bridge.call('luna://org.webosbrew.hbchannel.service/exec', JSON.stringify({command: cmd}));
+}
+function show(r) {
+  document.getElementById('out').textContent = r.stdoutString !== undefined ? (r.stdoutString + (r.stderrString || '')) || 'done'
+    : 'Homebrew Channel root service not available: ' + JSON.stringify(r);
+}
+function status() { exec('sh ' + SH + ' status', show); }
+document.getElementById('start').onclick = function () { exec('sh ' + SH + ' start; sleep 2; sh ' + SH + ' status', show); };
+document.getElementById('stop').onclick = function () { exec('sh ' + SH + ' stop; sh ' + SH + ' status', show); };
+document.getElementById('remove').onclick = function () { exec('sh ' + SH + ' remove; sh ' + SH + ' status', show); };
+document.getElementById('start').focus();
+status();
+</script></body></html>

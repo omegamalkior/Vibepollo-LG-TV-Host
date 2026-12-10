@@ -55,6 +55,9 @@ extern "C" {
 #include "video_encoder_probe_policy.h"
 #include "video_policy.h"
 #include "webrtc_stream.h"
+#ifdef SUNSHINE_BUILD_WEBOS
+  #include "platform/linux/webos/webos.h"
+#endif
 
 #if defined(__linux__) && defined(SUNSHINE_BUILD_CUDA)
   #include "platform/linux/cuda.h"
@@ -6408,10 +6411,13 @@ namespace video {
     hdr_info = std::make_unique<hdr_info_raw_t>(false);
     if (colorspace_is_hdr(colorspace)) {
       SS_HDR_METADATA metadata {};
+#ifdef SUNSHINE_ENABLE_NV_TRUEHDR
       if (config.rtx_hdr_active) {
         metadata = synthesize_rtx_hdr_metadata(config.rtx_hdr_peak_nits);
         hdr_info = std::make_unique<hdr_info_raw_t>(true, metadata);
-      } else if (display_is_hdr && disp.get_hdr_metadata(metadata)) {
+      } else
+#endif
+      if (display_is_hdr && disp.get_hdr_metadata(metadata)) {
         hdr_info = std::make_unique<hdr_info_raw_t>(true, metadata);
       } else {
         BOOST_LOG(error) << "Couldn't get display hdr metadata when colorspace selection indicates it should have one";
@@ -6586,6 +6592,108 @@ namespace video {
     }
   }
 
+#ifdef SUNSHINE_BUILD_WEBOS
+  /**
+   * @brief Encode loop for LG webOS TVs.
+   * @details The TV's hardware encoder runs in the vpcap helper and already
+   *          produces H.264. Capture images are timing ticks only; the access
+   *          units are forwarded in stream order so no P-frame is ever dropped
+   *          or repeated.
+   * @return True when the caller should reinitialize, false to end the session.
+   */
+  bool encode_run_webos(
+    int &frame_nr,
+    safe::mail_t mail,
+    img_event_t images,
+    config_t &config,
+    std::shared_ptr<platf::display_t> disp,
+    safe::signal_t &reinit_event,
+    void *channel_data
+  ) {
+    auto *webos_disp = dynamic_cast<platf::webos::display_t *>(disp.get());
+    if (!webos_disp) {
+      BOOST_LOG(error) << "webOS: capture display is not a webOS display"sv;
+      return false;
+    }
+
+    auto shutdown_event = mail->event<bool>(mail::shutdown);
+    auto touch_port_event = mail->event<input::touch_port_t>(mail::touch_port);
+    auto packets = mail::man->queue<packet_t>(mail::video_packets);
+    auto idr_events = mail->event<bool>(mail::idr);
+    auto invalidate_ref_frames_events = mail->event<std::pair<int64_t, int64_t>>(mail::invalidate_ref_frames);
+    auto bitrate_events = mail->event<int>(mail::dynamic_bitrate);
+
+    std::shared_ptr<platf::webos::helper_t> helper;
+    bool idr_pending = true;
+    bool waiting_for_idr = true;
+    std::uint64_t forwarded = 0;
+    auto last_log = std::chrono::steady_clock::now();
+    platf::webos::access_unit_t au;
+
+    while (true) {
+      raise_touch_port_if_geometry_changed(touch_port_event, disp.get(), config);
+      const bool reinit_pending = reinit_event.peek();
+      if (shutdown_event->peek() || !images->running() || reinit_pending) {
+        return reinit_pending && !shutdown_event->peek() && images->running();
+      }
+
+      while (bitrate_events->peek()) {
+        if (auto b = bitrate_events->pop(0ms)) {
+          BOOST_LOG(info) << "webOS: runtime bitrate change to "sv << *b << " kbps is applied on the next stream"sv;
+        }
+      }
+      if (idr_events->peek()) {
+        idr_events->pop();
+        idr_pending = true;
+      }
+      while (invalidate_ref_frames_events->peek()) {
+        invalidate_ref_frames_events->pop(0ms);
+        idr_pending = true;
+      }
+
+      // Capture ticks only wake us up; drain them so the image pool never runs dry.
+      auto tick = images->pop(20ms);
+      (void) tick;
+
+      auto current = webos_disp->helper();
+      if (current != helper) {
+        helper = std::move(current);
+        idr_pending = true;
+        waiting_for_idr = true;
+      }
+      if (!helper) {
+        continue;
+      }
+      if (idr_pending) {
+        helper->request_idr();
+        idr_pending = false;
+      }
+
+      while (helper->pop(au, 0ms)) {
+        if (waiting_for_idr && !au.idr) {
+          continue;  // the client must start on an IDR
+        }
+        waiting_for_idr = false;
+        const auto now = std::chrono::steady_clock::now();
+        auto packet = std::make_unique<packet_raw_generic>(std::move(au.data), frame_nr++, au.idr);
+        packet->channel_data = channel_data;
+        packet->frame_timestamp = au.captured_at;
+        packet->capture_timestamp = au.captured_at;
+        packet->host_processing_timestamp = au.captured_at;  // reported latency = capture -> send
+        packet->packet_enqueue_timestamp = now;
+        packets->raise(std::move(packet));
+        ++forwarded;
+      }
+
+      if (auto now = std::chrono::steady_clock::now(); now - last_log >= 10s) {
+        BOOST_LOG(debug) << "webOS encode loop: forwarded "sv << forwarded << " access units in 10s"sv;
+        forwarded = 0;
+        last_log = now;
+      }
+    }
+  }
+#endif
+
   void capture_async(
     safe::mail_t mail,
     config_t &config,
@@ -6660,6 +6768,13 @@ namespace video {
         display = source_ctx.display_wp->lock();
       }
 
+#ifdef SUNSHINE_BUILD_WEBOS
+      publish_touch_port(touch_port_event, make_port(display.get(), config));
+      if (!encode_run_webos(frame_nr, mail, images, config, display, source_ctx.reinit_event, channel_data)) {
+        return;
+      }
+      continue;
+#endif
       if (config.videoFormat == 3) {
         hdr_info_t hdr_info;
         const auto colorspace = pyrowave_session_colorspace(*display, config, hdr_info);
@@ -6908,7 +7023,12 @@ namespace video {
 
     idr_events->raise(true);
     // PyroWave sessions always run on the async path (see encode_run_pyrowave).
-    if ((encoder->flags & PARALLEL_ENCODING) || config.capture_source != capture_source_e::active_output ||
+#ifdef SUNSHINE_BUILD_WEBOS
+    const bool force_async = true;  // the webOS encode loop only exists on the async path
+#else
+    const bool force_async = false;
+#endif
+    if (force_async || (encoder->flags & PARALLEL_ENCODING) || config.capture_source != capture_source_e::active_output ||
         config.videoFormat == 3) {
       capture_async(std::move(mail), config, channel_data);
     } else {
@@ -7423,6 +7543,25 @@ namespace video {
 
   int probe_encoders() {
     std::lock_guard<std::mutex> lock(encoder_probe_mutex);
+#ifdef SUNSHINE_BUILD_WEBOS
+    {
+      // The LG hardware encoder lives in the vpcap helper: H.264 SDR 4:2:0 only.
+      // Probing it would start vtcapture once per format, so it is declared instead.
+      auto &encoder = software;
+      encoder.h264.capabilities.reset();
+      encoder.h264[encoder_t::PASSED] = true;
+      encoder.hevc.capabilities.reset();
+      encoder.av1.capabilities.reset();
+      chosen_encoder = &encoder;
+      active_hevc_mode = 1;
+      active_av1_mode = 1;
+      active_pyrowave_mode = 1;
+      last_encoder_probe_supported_ref_frames_invalidation = false;
+      last_encoder_probe_supported_yuv444_for_codec = {};
+      BOOST_LOG(info) << "Found H.264 encoder: LG lxvideoenc (hardware, via vpcap) [webos]"sv;
+      return 0;
+    }
+#endif
     const auto probe_target = resolve_probe_target();
     const auto &required_adapter = probe_target.required_adapter;
     const auto cache_key = build_probe_cache_key(&probe_target);

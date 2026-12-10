@@ -302,7 +302,19 @@ elseif(${SUNSHINE_ENABLE_KWIN} AND NOT WAYLAND_FOUND)
     message(FATAL_ERROR "SUNSHINE_ENABLE_KWIN requires SUNSHINE_ENABLE_WAYLAND — KWin capture disabled")
 endif()
 
+# LG webOS
+if(SUNSHINE_ENABLE_WEBOS)
+    add_compile_definitions(SUNSHINE_BUILD_WEBOS)
+    list(APPEND PLATFORM_TARGET_FILES
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/webos/webos.h"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/webos/webos_display.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/webos/webos_audio.cpp"
+            "${CMAKE_SOURCE_DIR}/src/platform/linux/webos/webos_helper.cpp")
+    list(APPEND PLATFORM_LIBRARIES z)
+endif()
+
 if(NOT ${CUDA_FOUND}
+        AND NOT SUNSHINE_ENABLE_WEBOS
         AND NOT (${LIBDRM_FOUND} AND ${LIBCAP_FOUND})
         AND NOT ${LIBVA_FOUND}
         AND NOT ${KWIN_FOUND}
