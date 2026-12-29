@@ -116,9 +116,6 @@ namespace platf::webos {
     std::shared_ptr<helper_t> helper_;
   };
 
-  /// Consecutive vpcap start failures (shared across display re-creations).
-  inline int failed_starts_ = 0;
-
   std::shared_ptr<platf::display_t> make_display(const ::video::config_t &config);
   std::vector<std::string> display_names();
 

@@ -5,6 +5,7 @@
 #include "webos.h"
 
 #include <algorithm>
+#include <atomic>
 
 #include "src/config.h"
 #include "src/logging.h"
@@ -86,20 +87,34 @@ namespace platf::webos {
   }
 
   capture_e display_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
-    // Back off when vpcap keeps dying right after start (missing LS2 role, capture busy).
-    if (failed_starts_ >= 5) {
-      BOOST_LOG(error) << "webOS: vpcap failed to start "sv << failed_starts_ << " times; giving up on this capture session"sv;
-      failed_starts_ = 0;
+    // Shared across display re-creations and client reconnects. A Stop/Start
+    // of the host clears the latch. A slow exit or a frame never earns retries.
+    static std::atomic_flag busy = ATOMIC_FLAG_INIT;
+    if (busy.test_and_set(std::memory_order_acquire)) {
       return capture_e::error;
     }
-    if (failed_starts_ > 0) {
-      std::this_thread::sleep_for(std::chrono::milliseconds {500 * failed_starts_});
+    auto release_capture = util::fail_guard([]() { busy.clear(std::memory_order_release); });
+    static unsigned failures = 0;  // accessed only while holding busy
+    constexpr unsigned limit = 5;
+    if (failures >= limit) {
+      return capture_e::error;
+    }
+    const auto failed = [limit]() {
+      if (++failures >= limit) {
+        BOOST_LOG(error) << "webOS: capture disabled after five helper failures. Check the cause, then stop and start Vibepollo."sv;
+        return capture_e::error;
+      }
+      BOOST_LOG(error) << "webOS: vpcap failure "sv << failures << " of "sv << limit;
+      return capture_e::reinit;
+    };
+    if (failures) {
+      std::this_thread::sleep_for(std::chrono::milliseconds {500 * failures});
     }
     auto helper = std::make_shared<helper_t>(params_);
     if (!helper->start()) {
+      failed();
       return capture_e::error;
     }
-    const auto started_at = std::chrono::steady_clock::now();
     {
       std::lock_guard lg {helper_mtx_};
       helper_ = helper;
@@ -115,13 +130,7 @@ namespace platf::webos {
     while (true) {
       const auto produced = helper->wait_produced(seen, 200ms);
       if (!helper->running()) {
-        BOOST_LOG(error) << "webOS: vpcap exited; reinitializing capture"sv;
-        if (seen == 0 && std::chrono::steady_clock::now() - started_at < 5s) {
-          ++failed_starts_;
-        } else {
-          failed_starts_ = 0;
-        }
-        return capture_e::reinit;
+        return failed();
       }
       const auto now = std::chrono::steady_clock::now();
       const bool fresh = produced > seen;
