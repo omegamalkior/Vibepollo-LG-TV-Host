@@ -104,7 +104,7 @@ case "$1" in
   start)
     setup
     systemctl is-active -q $UNIT || systemd-run --unit=$UNIT --collect \
-      -p Restart=always -p RestartSec=5 -p LimitCORE=0 -p WorkingDirectory="$APP" \
+      -p Restart=always -p RestartSec=5 -p StartLimitIntervalSec=120 -p StartLimitBurst=5 -p LimitCORE=0 -p WorkingDirectory="$APP" \
       "$APP/bin/vibepollo" "$DATA/sunshine.conf" >/dev/null 2>&1
     ;;
   stop) systemctl stop $UNIT 2>/dev/null; killall vpcap 2>/dev/null; true ;;

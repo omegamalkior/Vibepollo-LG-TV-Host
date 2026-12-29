@@ -53,7 +53,7 @@ namespace platf::webos {
       capture_e sample(std::vector<float> &frame_buffer) override {
         const std::size_t want = pcm_.size() * sizeof(std::int16_t);
         bool have = fd_ >= 0 && read_frame(want);
-        if (have && automatic_ && !monitor_ && !confirmed_ && attempts_ < max_attempts) {
+        if (have && automatic_ && !confirmed_ && attempts_ < max_attempts) {
           // Inspect startup only. Do not change sources during a later quiet scene.
           // Ignore isolated clicks and near-zero mixer noise.
           std::uint64_t power = 0;
@@ -67,10 +67,20 @@ namespace platf::webos {
           if (audible_ >= sample_rate_ / 10) {
             confirmed_ = true;
           } else if (observed_ >= 2ull * sample_rate_) {
-            BOOST_LOG(info) << "webOS audio: quiet mixer at startup, trying the output monitor"sv;
-            stop();
-            monitor_ = true;
-            start();
+            if (!monitor_) {
+              BOOST_LOG(info) << "webOS audio: quiet mixer at startup, probing the output monitor"sv;
+              stop();
+              monitor_ = true;
+              start();
+            } else {
+              // Both mixer and monitor were quiet at startup (e.g. menu or paused HDMI).
+              // Return to the LG mixer and stay there so HDMI audio works once playback starts.
+              BOOST_LOG(info) << "webOS audio: output monitor also quiet, returning to the LG mixer"sv;
+              stop();
+              monitor_ = false;
+              start();
+              confirmed_ = true;
+            }
           }
         }
         if (!have) {
@@ -201,7 +211,31 @@ namespace platf::webos {
         }
         if (pid_ > 0) {
           ::kill(pid_, SIGTERM);
-          while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
+          const auto deadline = std::chrono::steady_clock::now() + 1s;
+          while (true) {
+            int st = 0;
+            pid_t w = ::waitpid(pid_, &st, WNOHANG);
+            if (w == pid_ || (w < 0 && errno == ECHILD)) {
+              break;
+            }
+            if (w < 0 && errno == EINTR) {
+              continue;
+            }
+            if (std::chrono::steady_clock::now() >= deadline) {
+              BOOST_LOG(warning) << "webOS audio: capture helper hung after SIGTERM, sending SIGKILL"sv;
+              ::kill(pid_, SIGKILL);
+              const auto kill_deadline = std::chrono::steady_clock::now() + 1s;
+              while (std::chrono::steady_clock::now() < kill_deadline) {
+                w = ::waitpid(pid_, &st, WNOHANG);
+                if (w == pid_ || (w < 0 && errno == ECHILD)) {
+                  break;
+                }
+                std::this_thread::sleep_for(10ms);
+              }
+              break;
+            }
+            std::this_thread::sleep_for(10ms);
+          }
           pid_ = -1;
         }
       }

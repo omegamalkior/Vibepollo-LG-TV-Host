@@ -153,7 +153,7 @@ int main(int argc, char **argv) {
   p.i_fps_num = opt_fps;
   p.i_fps_den = 1;
   p.i_keyint_max = opt_fps * 2;
-  p.i_threads = 4;
+  p.i_threads = 2;
   p.i_bframe = 0;
   p.b_repeat_headers = 1;
   p.b_annexb = 1;
@@ -169,7 +169,9 @@ int main(int argc, char **argv) {
   x264_picture_t pic, out;
   if (x264_picture_alloc(&pic, X264_CSP_NV12, cw, ch)) goto close_encoder;
   LOG("READY %dx%d", cw, ch);
-  uint64_t start = now_us(), next = start, last_ok = start;
+  uint64_t start = now_us(), next = start, last_ok = start, last_push = 0;
+  uint64_t st_out = 0, st_bytes = 0, st_lat_sum = 0, st_lat_max = 0;
+  char *last_buf = NULL;
   int64_t seq = 0;
   r = 0;
   while (!g_quit) {
@@ -192,6 +194,13 @@ int main(int argc, char **argv) {
       continue;
     }
     last_ok = t;
+    int fresh = (b.a0 != last_buf);
+    if (!opt_bench && !fresh && !g_force_idr && last_push && (t - last_push) < 100000) {
+      usleep(2000);
+      continue;
+    }
+    last_buf = b.a0;
+    last_push = t;
     next = t + 1000000 / opt_fps;
     if (stride == cw && pic.img.i_stride[0] == cw && pic.img.i_stride[1] == cw) {
       memcpy(pic.img.plane[0], b.a0, (size_t)cw * ch);
@@ -209,13 +218,24 @@ int main(int argc, char **argv) {
     int count;
     int bytes = x264_encoder_encode(enc, &nal, &count, &pic, &out);
     if (bytes < 0) { r = 11; break; }
-    if (!bytes || opt_bench) continue;
+    if (!bytes) continue;
+    uint64_t lat = now_us() - t;
+    st_out++; st_bytes += (uint64_t)bytes; st_lat_sum += lat; if (lat > st_lat_max) st_lat_max = lat;
+    if (opt_bench) continue;
     uint8_t header[20] = {'V','P','C','F'};
     uint32_t size = bytes, key = out.b_keyframe ? 1 : 0;
     memcpy(header + 4, &size, 4);
     memcpy(header + 8, &key, 4);
     memcpy(header + 12, &t, 8);
     if (write_all(g_out_fd, header, sizeof header) || write_all(g_out_fd, nal[0].p_payload, size)) break;
+  }
+  {
+    double secs = (now_us() - start) / 1e6;
+    if (secs > 0 && st_out > 0) {
+      LOG("final: out %llu (%.1f fps), %.1f Mbps, enc latency avg %.1f ms max %.1f ms",
+          (unsigned long long)st_out, st_out / secs, st_bytes * 8.0 / secs / 1e6,
+          st_lat_sum / 1000.0 / st_out, st_lat_max / 1000.0);
+    }
   }
   x264_picture_clean(&pic);
 close_encoder:

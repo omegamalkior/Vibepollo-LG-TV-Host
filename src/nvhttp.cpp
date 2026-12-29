@@ -4380,14 +4380,14 @@ namespace nvhttp {
 #ifdef SUNSHINE_BUILD_WEBOS
       {
         pt::ptree modes;
-        for (const auto &[w, h] : {std::pair {640, 360}, std::pair {1280, 720}, std::pair {1920, 1080}}) {
-          for (int fps : {30, 60}) {
-            pt::ptree mode;
-            mode.put("Width", w);
-            mode.put("Height", h);
-            mode.put("RefreshRate", fps);
-            modes.push_back(std::make_pair("DisplayMode", std::move(mode)));
-          }
+        for (const auto &[w, h, fps] : {std::tuple {640, 360, 30}, std::tuple {640, 360, 60},
+                                        std::tuple {1280, 720, 30}, std::tuple {1280, 720, 60},
+                                        std::tuple {1920, 1080, 30}}) {
+          pt::ptree mode;
+          mode.put("Width", w);
+          mode.put("Height", h);
+          mode.put("RefreshRate", fps);
+          modes.push_back(std::make_pair("DisplayMode", std::move(mode)));
         }
         tree.add_child("root.SupportedDisplayMode", std::move(modes));
       }
