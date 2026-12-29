@@ -47,9 +47,10 @@ namespace platf::webos {
     params_.bitrate_kbps = std::clamp(config.bitrate > 0 ? config.bitrate : 20000, 500, 40000);
     params_.dump_location = env_int("VIBEPOLLO_WEBOS_DUMP", 2);
 
-    // The whole TV panel is the "desktop" for input mapping.
-    env_width = env_logical_width = 1920;
-    env_height = env_logical_height = 1080;
+    // Match capture dimensions so absolute mouse/touch covers 100% of the TV screen
+    // at every negotiated resolution (e.g. 360p, 720p60, 1080p30).
+    env_width = env_logical_width = params_.width;
+    env_height = env_logical_height = params_.height;
     width = logical_width = params_.width;
     height = logical_height = params_.height;
     offset_x = offset_y = 0;

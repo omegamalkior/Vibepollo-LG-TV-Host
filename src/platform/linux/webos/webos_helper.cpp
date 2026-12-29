@@ -123,7 +123,10 @@ namespace platf::webos {
     }
 
     pid_ = pid;
-    in_fd_ = in_pipe[1];
+    {
+      std::lock_guard lg {in_mtx_};
+      in_fd_ = in_pipe[1];
+    }
     out_fd_ = out_pipe[0];
     err_fd_ = err_pipe[0];
     {
@@ -141,35 +144,44 @@ namespace platf::webos {
   void helper_t::stop() {
     if (pid_ > 0) {
       send("Q\n");
-      // Give vpcap a moment to release vtcapture cleanly, then force it.
-      for (int i = 0; i < 50; ++i) {
-        int status;
-        if (waitpid(pid_, &status, WNOHANG) == pid_) {
-          pid_ = -1;
-          break;
-        }
-        std::this_thread::sleep_for(20ms);
-      }
-      if (pid_ > 0) {
-        ::kill(pid_, SIGTERM);
-        for (int i = 0; i < 50 && pid_ > 0; ++i) {
-          int status;
-          if (waitpid(pid_, &status, WNOHANG) == pid_) {
+      auto reap_for = [&](std::chrono::milliseconds limit) {
+        const auto deadline = std::chrono::steady_clock::now() + limit;
+        while (pid_ > 0) {
+          int status = 0;
+          pid_t w = ::waitpid(pid_, &status, WNOHANG);
+          if (w == pid_ || (w < 0 && errno == ECHILD)) {
             pid_ = -1;
-          } else {
-            std::this_thread::sleep_for(20ms);
+            return true;
           }
+          if (w < 0 && errno == EINTR) {
+            continue;
+          }
+          if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+          }
+          std::this_thread::sleep_for(20ms);
         }
-        if (pid_ > 0) {
+        return true;
+      };
+      // Give vpcap a moment to release vtcapture cleanly, then force it with bounded waits.
+      if (!reap_for(1000ms) && pid_ > 0) {
+        ::kill(pid_, SIGTERM);
+        if (!reap_for(1000ms) && pid_ > 0) {
+          BOOST_LOG(warning) << "webOS: vpcap hung after SIGTERM, sending SIGKILL"sv;
           ::kill(pid_, SIGKILL);
-          waitpid(pid_, nullptr, 0);
+          if (!reap_for(1000ms)) {
+            BOOST_LOG(error) << "webOS: vpcap did not exit within 1s after SIGKILL"sv;
+          }
           pid_ = -1;
         }
       }
     }
-    if (in_fd_ >= 0) {
-      ::close(in_fd_);
-      in_fd_ = -1;
+    {
+      std::lock_guard lg {in_mtx_};
+      if (in_fd_ >= 0) {
+        ::close(in_fd_);
+        in_fd_ = -1;
+      }
     }
     if (reader_.joinable()) {
       reader_.join();
@@ -196,6 +208,7 @@ namespace platf::webos {
   }
 
   bool helper_t::send(const char *line) {
+    std::lock_guard lg {in_mtx_};
     if (in_fd_ < 0) {
       return false;
     }

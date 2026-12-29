@@ -53,7 +53,10 @@ namespace platf::webos {
       capture_e sample(std::vector<float> &frame_buffer) override {
         const std::size_t want = pcm_.size() * sizeof(std::int16_t);
         bool have = fd_ >= 0 && read_frame(want);
-        if (have && automatic_ && !confirmed_ && attempts_ < max_attempts) {
+        if (have && automatic_ && !monitor_) {
+          mixer_ever_read_ = true;
+        }
+        if (have && automatic_ && !confirmed_) {
           // Inspect startup only. Do not change sources during a later quiet scene.
           // Ignore isolated clicks and near-zero mixer noise.
           std::uint64_t power = 0;
@@ -66,33 +69,50 @@ namespace platf::webos {
           }
           if (audible_ >= sample_rate_ / 10) {
             confirmed_ = true;
+            was_confirmed_ = true;
           } else if (observed_ >= 2ull * sample_rate_) {
-            if (!monitor_) {
+            if (!monitor_ && !probed_monitor_) {
               BOOST_LOG(info) << "webOS audio: quiet mixer at startup, probing the output monitor"sv;
+              probed_monitor_ = true;
               stop();
               monitor_ = true;
-              start();
-            } else {
+              start(false);
+            } else if (monitor_ && !mixer_failed_ && !returned_to_mixer_) {
               // Both mixer and monitor were quiet at startup (e.g. menu or paused HDMI).
               // Return to the LG mixer and stay there so HDMI audio works once playback starts.
               BOOST_LOG(info) << "webOS audio: output monitor also quiet, returning to the LG mixer"sv;
+              returned_to_mixer_ = true;
               stop();
               monitor_ = false;
-              start();
+              start(false);
               confirmed_ = true;
+              was_confirmed_ = true;
+            } else {
+              // Either the LG mixer already failed on this TV or probe already finished; stay here.
+              BOOST_LOG(info) << "webOS audio: keeping current audio source after startup probe"sv;
+              confirmed_ = true;
+              was_confirmed_ = true;
             }
           }
         }
         if (!have) {
+          if (automatic_ && !monitor_ && !mixer_ever_read_) {
+            mixer_failed_ = true;
+          }
           // No device (or it stalled): deliver real-time silence so the stream stays up.
           std::fill(pcm_.begin(), pcm_.end(), 0);
           std::this_thread::sleep_for(std::chrono::microseconds {1000000ll * frame_size_ / sample_rate_});
           if (device_ != "none" && attempts_ < max_attempts && fd_ < 0 &&
               std::chrono::steady_clock::now() >= retry_at_) {
-            if (automatic_) {
-              monitor_ = !monitor_;
+            if (automatic_ && !was_confirmed_) {
+              if (!monitor_ || !mixer_failed_) {
+                monitor_ = !monitor_;
+              }
             }
-            start();
+            start(true);
+            if (was_confirmed_) {
+              confirmed_ = true;
+            }
           }
         }
         const std::size_t frames = std::min<std::size_t>(frame_size_, frame_buffer.size() / channels_);
@@ -142,11 +162,13 @@ namespace platf::webos {
         return true;
       }
 
-      void start() {
-        if (attempts_ >= max_attempts) {
-          return;
+      void start(bool count_attempt = true) {
+        if (count_attempt) {
+          if (attempts_ >= max_attempts) {
+            return;
+          }
+          ++attempts_;
         }
-        ++attempts_;
         observed_ = audible_ = 0;
         confirmed_ = false;
         retry_at_ = std::chrono::steady_clock::now() + 1s;
@@ -240,10 +262,12 @@ namespace platf::webos {
         }
       }
 
-      static constexpr unsigned max_attempts = 3;
+      static constexpr unsigned max_attempts = 5;
       unsigned attempts_ = 0;
       std::string device_ = "auto";
       bool automatic_ = false, monitor_ = false, confirmed_ = false;
+      bool was_confirmed_ = false, mixer_ever_read_ = false, mixer_failed_ = false;
+      bool probed_monitor_ = false, returned_to_mixer_ = false;
       std::uint64_t observed_ = 0, audible_ = 0;
       int channels_;
       std::uint32_t sample_rate_;

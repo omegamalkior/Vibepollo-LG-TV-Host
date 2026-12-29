@@ -120,5 +120,5 @@ case "$1" in
     ls-control scan-services >/dev/null 2>&1
     ;;
   creds) "$APP/bin/vibepollo" "$DATA/sunshine.conf" --creds "$2" "$3" 2>&1 | tail -n 1 ;;
-  *) echo "usage: $0 setup|start|stop|status|remove|creds <user> <pass>"; exit 1 ;;
+  *) echo "usage: $0 setup|start|stop|status|controls|viewonly|remove|creds <user> <pass>"; exit 1 ;;
 esac

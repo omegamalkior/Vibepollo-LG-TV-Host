@@ -258,10 +258,12 @@ int main(int argc, char **argv) {
   if (r) { LOG("vtCapture_init=%d (11=permission denied, 17=busy)", r); vt_rel(drv); return 4; }
   VT_PROPS props = {opt_dump, {0, 0}, {(int16_t)opt_w, (int16_t)opt_h}, 3, opt_fps};
   if ((r = vt_pre(drv, client, &props))) { LOG("vtCapture_preprocess=%d", r); vt_fin(drv, client); vt_rel(drv); return 5; }
-  VT_PLANE pl;
+  VT_PLANE pl = {0};
   if ((r = vt_plane(drv, client, &pl))) { LOG("vtCapture_planeInfo=%d", r); goto out_post; }
   int cw = pl.plane.c, ch = pl.plane.d, stride = pl.stride;
   LOG("capture %dx%d stride %d (requested %dx%d @%d, dump %d)", cw, ch, stride, opt_w, opt_h, opt_fps, opt_dump);
+  if (cw < 16 || ch < 2 || cw > 1920 || ch > 1080 || stride < cw || stride > 8192 ||
+      (cw & 1) || (ch & 1)) { LOG("invalid capture plane %dx%d stride %d", cw, ch, stride); goto out_post; }
   if ((r = vt_proc(drv, client))) { LOG("vtCapture_process=%d", r); goto out_post; }
 
   // Encoder works on the capture size; keep it 16-aligned.
@@ -281,9 +283,9 @@ int main(int argc, char **argv) {
   uint64_t frame_interval = 1000000ull / opt_fps, next_due = 0;
   while (!g_quit) {
     if (opt_seconds && now_us() - t0 > opt_seconds * 1e6) break;
-    VT_BUF b;
+    VT_BUF b = {0};
     r = vt_cur(drv, &b);
-    if (r) {
+    if (r || !b.a0 || !b.a1) {
       if (r == 12 || r == 17) { LOG("capture lost (%d)", r); break; }
       usleep(5000); continue;
     }

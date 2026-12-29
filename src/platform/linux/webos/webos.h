@@ -90,6 +90,7 @@ namespace platf::webos {
     std::uint64_t produced_ = 0;
     int stream_width_ = 0;
     int stream_height_ = 0;
+    std::mutex in_mtx_;  ///< guards in_fd_ across request_idr() and stop()
   };
 
   /// Path of the vpcap helper binary.
