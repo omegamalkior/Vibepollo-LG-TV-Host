@@ -1,2 +1,5 @@
 vpcap
 dist/
+
+vpcap-c1
+libx264.so.155

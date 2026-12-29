@@ -70,3 +70,17 @@ packaging/webos/make-ipk.sh           # bundle libs + glibc, patchelf, build the
 ```
 
 `packaging/webos/test-client/dump.c` is the headless test decoder for moonlight-embedded (`-platform fake`) used for the numbers above.
+
+## LG C1 and C5 packages
+
+Use the package matching the TV. They share the same app ID. The C5 uses LG hardware H.264. The C1 build uses software H.264 via libx264 and does not send undocumented commands to the LG encoder. Start with 720p30 SDR or 360p30 on the C1. Live capture, audio, input and C1 throughput have not been validated on the device. The C1 encoder was tested under ARM emulation with synthetic NV12 buffers.
+
+For both models build the ARM64 host, then run build-vpcap.sh for the C5. Set BLD to the host build directory with its vibepollo executable and a real assets directory. Run bash make-ipk.sh with VP_MODEL=C5 to create dist/C5.
+
+For C1, extract Debian buster armel libc6 and libc6-dev 2.28-10+deb10u1 plus libx264-dev and libx264-155 0.155.2917+git0a84d98-2 with dpkg-deb -x into one C1_SYSROOT. Use the arm-linux-gnueabi toolchain with Linux headers. From this directory run:
+
+    export C1_SYSROOT=/path/to/armel-sysroot
+    sh build-c1.sh "$C1_SYSROOT"
+    VP_MODEL=C1 bash make-ipk.sh
+
+The package includes the armel x264 shared library next to vpcap, its copyright notice and GPL text. Debian source is in https://archive.debian.org/debian/pool/main/x/x264/ under x264_0.155.2917+git0a84d98-2.dsc. Keep the C1 and C5 outputs separate.
