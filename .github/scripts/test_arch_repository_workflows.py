@@ -80,7 +80,7 @@ class ArchRepositoryWorkflowTest(unittest.TestCase):
         self.assertIn("ARCH_REPO_GPG_PASSPHRASE", text)
         self.assertIn("ARCH_REPO_GPG_FINGERPRINT", text)
         self.assertIn("Imported signing key fingerprint does not match", text)
-        self.assertIn("schedule", workflow["on"])
+        self.assertNotIn("schedule", workflow["on"])
         self.assertNotIn("allow_draft", workflow["on"]["workflow_dispatch"]["inputs"])
         self.assertIn("/releases/latest", text)
         self.assertIn('vercmp "$package_version" "$previous_version"', text)
