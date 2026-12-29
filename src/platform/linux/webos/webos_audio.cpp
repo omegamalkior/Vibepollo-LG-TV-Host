@@ -1,13 +1,15 @@
 /**
  * @file src/platform/linux/webos/webos_audio.cpp
- * @brief webOS audio capture: raw PCM from the TV's ALSA mixer-capture device.
+ * @brief webOS audio capture: bounded capture from TV output paths.
  *
- * The TV's own `arecord` (32-bit, vendor ALSA config) reads the device and
+ * The TV's own arecord or parec reads an explicit output path and
  * pipes S16LE 48 kHz stereo to us; Vibepollo does the Opus encoding.
- * Device: $VIBEPOLLO_WEBOS_AUDIO_DEV (default hw:1,2 = "MixerCapture").
+ * Device: $VIBEPOLLO_WEBOS_AUDIO_DEV (auto, monitor, none or an explicit ALSA device).
  */
 #include "webos.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <cerrno>
 #include <csignal>
 #include <cstring>
@@ -34,7 +36,14 @@ namespace platf::webos {
           sample_rate_ {sample_rate},
           frame_size_ {frame_size} {
         pcm_.resize(frame_size * 2);
-        start();
+        if (auto env = std::getenv("VIBEPOLLO_WEBOS_AUDIO_DEV"); env && *env) {
+          device_ = env;
+        }
+        automatic_ = device_ == "auto";
+        monitor_ = device_ == "monitor";
+        if (device_ != "none") {
+          start();
+        }
       }
 
       ~arecord_mic_t() override {
@@ -44,11 +53,35 @@ namespace platf::webos {
       capture_e sample(std::vector<float> &frame_buffer) override {
         const std::size_t want = pcm_.size() * sizeof(std::int16_t);
         bool have = fd_ >= 0 && read_frame(want);
+        if (have && automatic_ && !monitor_ && !confirmed_ && attempts_ < max_attempts) {
+          // Inspect startup only. Do not change sources during a later quiet scene.
+          // Ignore isolated clicks and near-zero mixer noise.
+          std::uint64_t power = 0;
+          for (std::int32_t x : pcm_) {
+            power += x * x;
+          }
+          observed_ += frame_size_;
+          if (power >= 32ull * 32 * pcm_.size()) {
+            audible_ += frame_size_;
+          }
+          if (audible_ >= sample_rate_ / 10) {
+            confirmed_ = true;
+          } else if (observed_ >= 2ull * sample_rate_) {
+            BOOST_LOG(info) << "webOS audio: quiet mixer at startup, trying the output monitor"sv;
+            stop();
+            monitor_ = true;
+            start();
+          }
+        }
         if (!have) {
           // No device (or it stalled): deliver real-time silence so the stream stays up.
           std::fill(pcm_.begin(), pcm_.end(), 0);
           std::this_thread::sleep_for(std::chrono::microseconds {1000000ll * frame_size_ / sample_rate_});
-          if (fd_ < 0 && std::chrono::steady_clock::now() >= retry_at_) {
+          if (device_ != "none" && attempts_ < max_attempts && fd_ < 0 &&
+              std::chrono::steady_clock::now() >= retry_at_) {
+            if (automatic_) {
+              monitor_ = !monitor_;
+            }
             start();
           }
         }
@@ -72,14 +105,16 @@ namespace platf::webos {
       bool read_frame(std::size_t want) {
         auto *p = reinterpret_cast<std::uint8_t *>(pcm_.data());
         std::size_t got = 0;
+        const auto until = std::chrono::steady_clock::now() + 500ms;
         while (got < want) {
           pollfd pfd {fd_, POLLIN, 0};
-          int pr = ::poll(&pfd, 1, 500);
+          const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
+          int pr = left.count() > 0 ? ::poll(&pfd, 1, static_cast<int>(left.count())) : 0;
           if (pr <= 0) {
             if (pr < 0 && errno == EINTR) {
               continue;
             }
-            BOOST_LOG(warning) << "webOS audio: capture stalled; restarting arecord"sv;
+            BOOST_LOG(warning) << "webOS audio: capture stalled"sv;
             stop();
             return false;
           }
@@ -88,7 +123,7 @@ namespace platf::webos {
             if (r < 0 && errno == EINTR) {
               continue;
             }
-            BOOST_LOG(warning) << "webOS audio: arecord ended"sv;
+            BOOST_LOG(warning) << "webOS audio: capture ended"sv;
             stop();
             return false;
           }
@@ -98,30 +133,35 @@ namespace platf::webos {
       }
 
       void start() {
-        retry_at_ = std::chrono::steady_clock::now() + 5s;
-        std::string dev = "hw:1,2";
-        if (auto env = std::getenv("VIBEPOLLO_WEBOS_AUDIO_DEV"); env && *env) {
-          dev = env;
-        }
-        if (dev == "none") {
+        if (attempts_ >= max_attempts) {
           return;
         }
+        ++attempts_;
+        observed_ = audible_ = 0;
+        confirmed_ = false;
+        retry_at_ = std::chrono::steady_clock::now() + 1s;
+        const std::string dev = monitor_ ? "pcm_output.monitor" :
+                                automatic_ ? "hw:CARD=LGSIC,DEV=2" : device_;
         int out_pipe[2];
         if (pipe2(out_pipe, O_CLOEXEC)) {
           return;
         }
         auto rate = std::to_string(sample_rate_);
-        const char *path = "/usr/bin/arecord";
-        std::vector<char *> argv {
-          const_cast<char *>("arecord"), const_cast<char *>("-q"),
-          const_cast<char *>("-D"), dev.data(),
-          const_cast<char *>("-f"), const_cast<char *>("S16_LE"),
-          const_cast<char *>("-r"), rate.data(),
-          const_cast<char *>("-c"), const_cast<char *>("2"),
-          const_cast<char *>("-t"), const_cast<char *>("raw"),
-          const_cast<char *>("--buffer-time=40000"),
-          nullptr
-        };
+        // Never use the system default recording device. Only monitor the named sink.
+        const char *path = monitor_ ? "/usr/bin/parec" : "/usr/bin/arecord";
+        std::vector<std::string> args;
+        if (monitor_) {
+          args = {"parec", "--server=unix:/var/run/pulse/native", "--device=" + dev,
+                  "--raw", "--format=s16le", "--channels=2", "--rate=" + rate, "--latency-msec=20"};
+        } else {
+          args = {"arecord", "-q", "-D", dev, "-f", "S16_LE", "-r", rate,
+                  "-c", "2", "-t", "raw", "--buffer-time=40000"};
+        }
+        std::vector<char *> argv;
+        for (auto &arg : args) {
+          argv.push_back(arg.data());
+        }
+        argv.push_back(nullptr);
         posix_spawn_file_actions_t fa;
         posix_spawn_file_actions_init(&fa);
         posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
@@ -145,7 +185,7 @@ namespace platf::webos {
         posix_spawn_file_actions_destroy(&fa);
         ::close(out_pipe[1]);
         if (rc != 0) {
-          BOOST_LOG(warning) << "webOS audio: cannot start arecord: "sv << std::strerror(rc);
+          BOOST_LOG(warning) << "webOS audio: cannot start capture: "sv << std::strerror(rc);
           ::close(out_pipe[0]);
           return;
         }
@@ -161,11 +201,16 @@ namespace platf::webos {
         }
         if (pid_ > 0) {
           ::kill(pid_, SIGTERM);
-          waitpid(pid_, nullptr, 0);
+          while (waitpid(pid_, nullptr, 0) < 0 && errno == EINTR) {}
           pid_ = -1;
         }
       }
 
+      static constexpr unsigned max_attempts = 3;
+      unsigned attempts_ = 0;
+      std::string device_ = "auto";
+      bool automatic_ = false, monitor_ = false, confirmed_ = false;
+      std::uint64_t observed_ = 0, audible_ = 0;
       int channels_;
       std::uint32_t sample_rate_;
       std::uint32_t frame_size_;
