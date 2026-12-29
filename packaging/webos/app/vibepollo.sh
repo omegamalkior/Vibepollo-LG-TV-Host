@@ -112,7 +112,7 @@ case "$1" in
     systemctl is-active $UNIT
     pidof vibepollo vpcap
     grep -E '^[[:space:]]*(mouse|controller)[[:space:]]*=' "$DATA/sunshine.conf" 2>/dev/null
-    L=$(ls -t "$DATA"/logs/*.log 2>/dev/null | head -n 1); [ -n "$L" ] && tail -n 5 "$L"
+    L=$(ls -t "$DATA/sunshine.log" "$DATA"/logs/*.log 2>/dev/null | head -n 1); [ -n "$L" ] && tail -n 5 "$L"
     ;;
   remove)
     systemctl stop $UNIT 2>/dev/null; killall vpcap 2>/dev/null

@@ -152,7 +152,8 @@ int main(int argc, char **argv) {
   p.i_height = ch;
   p.i_fps_num = opt_fps;
   p.i_fps_den = 1;
-  p.i_keyint_max = opt_fps;
+  p.i_keyint_max = opt_fps * 2;
+  p.i_threads = 4;
   p.i_bframe = 0;
   p.b_repeat_headers = 1;
   p.b_annexb = 1;
@@ -192,10 +193,15 @@ int main(int argc, char **argv) {
     }
     last_ok = t;
     next = t + 1000000 / opt_fps;
-    for (int y = 0; y < ch; ++y)
-      memcpy(pic.img.plane[0] + y * pic.img.i_stride[0], b.a0 + y * stride, cw);
-    for (int y = 0; y < ch / 2; ++y)
-      memcpy(pic.img.plane[1] + y * pic.img.i_stride[1], b.a1 + y * stride, cw);
+    if (stride == cw && pic.img.i_stride[0] == cw && pic.img.i_stride[1] == cw) {
+      memcpy(pic.img.plane[0], b.a0, (size_t)cw * ch);
+      memcpy(pic.img.plane[1], b.a1, (size_t)cw * (ch / 2));
+    } else {
+      for (int y = 0; y < ch; ++y)
+        memcpy(pic.img.plane[0] + y * pic.img.i_stride[0], b.a0 + y * stride, cw);
+      for (int y = 0; y < ch / 2; ++y)
+        memcpy(pic.img.plane[1] + y * pic.img.i_stride[1], b.a1 + y * stride, cw);
+    }
     pic.i_pts = seq++;
     pic.i_type = g_force_idr ? X264_TYPE_IDR : X264_TYPE_AUTO;
     g_force_idr = 0;

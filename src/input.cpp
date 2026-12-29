@@ -2442,6 +2442,7 @@ namespace input {
     input->persist_gamepads = persist_gamepads;
     start_input_geometry_refresh(input);
 
+#ifndef SUNSHINE_BUILD_WEBOS
     // Workaround to ensure new frames will be captured when a client connects
     task_pool.pushDelayed([]() {
       if (mouse_controller) {
@@ -2450,6 +2451,7 @@ namespace input {
       }
     },
                           100ms);
+#endif
 
     return input;
   }

@@ -4377,6 +4377,21 @@ namespace nvhttp {
         codec_mode_flags |= pyrowave::protocol::SCM_MASK_PYROWAVE;
       }
       tree.put("root.ServerCodecModeSupport", codec_mode_flags);
+#ifdef SUNSHINE_BUILD_WEBOS
+      {
+        pt::ptree modes;
+        for (const auto &[w, h] : {std::pair {640, 360}, std::pair {1280, 720}, std::pair {1920, 1080}}) {
+          for (int fps : {30, 60}) {
+            pt::ptree mode;
+            mode.put("Width", w);
+            mode.put("Height", h);
+            mode.put("RefreshRate", fps);
+            modes.push_back(std::make_pair("DisplayMode", std::move(mode)));
+          }
+        }
+        tree.add_child("root.SupportedDisplayMode", std::move(modes));
+      }
+#endif
 
       tree.put("root.PairStatus", pair_status);
     // This is the host's outbound physical link, not measured end-to-end

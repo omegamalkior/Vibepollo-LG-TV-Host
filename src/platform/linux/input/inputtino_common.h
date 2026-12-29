@@ -50,6 +50,20 @@ namespace platf {
 
   struct input_raw_t {
     input_raw_t():
+#ifdef SUNSHINE_BUILD_WEBOS
+        mouse(config::input.mouse ? inputtino::Mouse::create({
+          .name = inputtino_name_for_seat("Mouse passthrough"sv),
+          .vendor_id = 0xBEEF,
+          .product_id = 0xDEAD,
+          .version = 0x111,
+        }) : inputtino::Result<inputtino::Mouse>(inputtino::Error("disabled by config"))),
+        keyboard(config::input.keyboard ? inputtino::Keyboard::create({
+          .name = inputtino_name_for_seat("Keyboard passthrough"sv),
+          .vendor_id = 0xBEEF,
+          .product_id = 0xDEAD,
+          .version = 0x111,
+        }) : inputtino::Result<inputtino::Keyboard>(inputtino::Error("disabled by config"))),
+#else
         mouse(inputtino::Mouse::create({
           .name = inputtino_name_for_seat("Mouse passthrough"sv),
           .vendor_id = 0xBEEF,
@@ -62,11 +76,12 @@ namespace platf {
           .product_id = 0xDEAD,
           .version = 0x111,
         })),
+#endif
         gamepads(MAX_GAMEPADS) {
-      if (!mouse) {
+      if (!mouse && config::input.mouse) {
         BOOST_LOG(warning) << "Unable to create virtual mouse: " << mouse.getErrorMessage();
       }
-      if (!keyboard) {
+      if (!keyboard && config::input.keyboard) {
         BOOST_LOG(warning) << "Unable to create virtual keyboard: " << keyboard.getErrorMessage();
       }
     }
@@ -86,6 +101,20 @@ namespace platf {
 
   struct client_input_raw_t: public client_input_t {
     client_input_raw_t(input_t &input):
+#ifdef SUNSHINE_BUILD_WEBOS
+        touch(config::input.mouse ? inputtino::TouchScreen::create({
+          .name = inputtino_name_for_seat("Touch passthrough"sv),
+          .vendor_id = 0xBEEF,
+          .product_id = 0xDEAD,
+          .version = 0x111,
+        }) : inputtino::Result<inputtino::TouchScreen>(inputtino::Error("disabled by config"))),
+        pen(config::input.mouse ? inputtino::PenTablet::create({
+          .name = inputtino_name_for_seat("Pen passthrough"sv),
+          .vendor_id = 0xBEEF,
+          .product_id = 0xDEAD,
+          .version = 0x111,
+        }) : inputtino::Result<inputtino::PenTablet>(inputtino::Error("disabled by config"))) {
+#else
         touch(inputtino::TouchScreen::create({
           .name = inputtino_name_for_seat("Touch passthrough"sv),
           .vendor_id = 0xBEEF,
@@ -98,11 +127,12 @@ namespace platf {
           .product_id = 0xDEAD,
           .version = 0x111,
         })) {
+#endif
       global = (input_raw_t *) input.get();
-      if (!touch) {
+      if (!touch && config::input.mouse) {
         BOOST_LOG(warning) << "Unable to create virtual touch screen: " << touch.getErrorMessage();
       }
-      if (!pen) {
+      if (!pen && config::input.mouse) {
         BOOST_LOG(warning) << "Unable to create virtual pen tablet: " << pen.getErrorMessage();
       }
     }
