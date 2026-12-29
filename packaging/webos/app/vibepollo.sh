@@ -59,7 +59,47 @@ HOOKEOF
   fi
 }
 
+# Explicit opt-in for paired clients. Never restart or change a running session.
+controls() (
+  config="$DATA/sunshine.conf"
+  state=$(systemctl is-active "$UNIT" 2>/dev/null)
+  case "$state" in
+    inactive|failed|unknown) ;;
+    *) echo "Stop the host before changing controls."; exit 1 ;;
+  esac
+  if pidof vibepollo >/dev/null 2>&1; then
+    echo "Stop the host before changing controls."; exit 1
+  fi
+  if [ ! -f "$config" ] || [ -L "$config" ]; then
+    echo "Start and stop the host once to create its settings."; exit 1
+  fi
+  mode=disabled
+  if [ "$1" = controls ]; then
+    if [ ! -c /dev/uinput ] || [ ! -w /dev/uinput ]; then
+      echo "Virtual input is unavailable. Settings unchanged."; exit 1
+    fi
+    mode=enabled
+  fi
+  umask 077
+  tmp=$(mktemp "$DATA/.controls.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  # Keep all unrelated options, including audio and pairing settings.
+  awk -v mode="$mode" '
+    /^[[:space:]]*(mouse|controller|keyboard)[[:space:]]*=/ { next }
+    mode == "enabled" && /^[[:space:]]*gamepad[[:space:]]*=/ { next }
+    { print }
+    END {
+      print "keyboard = disabled"
+      print "mouse = " mode
+      print "controller = " mode
+      if (mode == "enabled") print "gamepad = xone"
+    }' "$config" > "$tmp" || exit 1
+  mv -f "$tmp" "$config" || exit 1
+  echo "Mouse and controller $mode. Start the host to apply."
+)
+
 case "$1" in
+  controls|viewonly) controls "$1" ;;
   setup) setup ;;
   start)
     setup
@@ -71,6 +111,7 @@ case "$1" in
   status)
     systemctl is-active $UNIT
     pidof vibepollo vpcap
+    grep -E '^[[:space:]]*(mouse|controller)[[:space:]]*=' "$DATA/sunshine.conf" 2>/dev/null
     L=$(ls -t "$DATA"/logs/*.log 2>/dev/null | head -n 1); [ -n "$L" ] && tail -n 5 "$L"
     ;;
   remove)

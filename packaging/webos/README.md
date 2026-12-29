@@ -38,7 +38,7 @@ Moonlight  <==>  vibepollo (aarch64, bundled glibc + libs)
 
 - Capture: `libvtcapture`, the same API `hyperion-webos`/PicCap use (that project was the capture reference; `webos-vncserver` reads the GPU framebuffer and only works on old SoCs).
 - Encode: LG's BSP GStreamer element `lxvideoenc` (H.264 High, no B-frames, forced IDR on request).
-- Vibepollo changes: `SUNSHINE_ENABLE_WEBOS` build option, `src/platform/linux/webos/`, a passthrough encode loop (`encode_run_webos` in `src/video.cpp`), and an ALSA audio source.
+- Vibepollo changes: `SUNSHINE_ENABLE_WEBOS` build option, `src/platform/linux/webos/`, a passthrough encode loop (`encode_run_webos` in `src/video.cpp`), and a TV-native audio reader.
 - `vibepollo.sh setup` writes a luna-bus role + manifest for `vpcap` into `/var/luna-service2-dev` (libvtcapture aborts without it) and a boot hook `/var/lib/webosbrew/init.d/60-vibepollo`.
 
 ## Limits
@@ -46,8 +46,10 @@ Moonlight  <==>  vibepollo (aarch64, bundled glibc + libs)
 - **H.264 only**, SDR, 4:2:0, max 1920x1080. Turn HEVC/AV1/HDR off in Moonlight (the host only advertises H.264).
 - 1080p tops out at about 45 fps (hardware encoder throughput). 720p60 is the smooth mode.
 - **HDCP-protected content is black** (most streaming apps, protected HDMI sources).
-- **Audio is experimental and unverified.** Packets flow, but the default device (`hw:1,2` MixerCapture) was silent in testing and no known test tone was available. Try another device with `VIBEPOLLO_WEBOS_AUDIO_DEV` (for example `hw:1,3`) or `none`.
-- **Input is off by default and untested** (`keyboard/mouse/controller = disabled` in `sunshine.conf`). The uinput backend is compiled in; enabling it may wake the panel.
+- **Audio (experimental).** Automatic mode checks the LG mixer for the first two seconds. If fewer than 100 ms of frames clear the signal threshold, the host tries PulseAudio's named `pcm_output.monitor` once. Initial silence can occur during quiet content. Monitor audio depends on the TV output route and may omit HDMI. The reader makes at most three launches per stream, including retries after a stall. Set `VIBEPOLLO_WEBOS_AUDIO_DEV` in the host process environment to `monitor`, an explicit ALSA device, or `none` to override automatic selection. No mixer levels or output routes are set.
+- **Mouse and gamepad (experimental).** New installs start in view-only mode. With the host stopped, choose **Enable clicks + controller**, then **Start**. Use a trusted paired Moonlight client with mouse and controller permissions. Use mouse or trackpad mode for tap-to-click. The host requests an Xbox One virtual controller for compatible TV apps. Keyboard input stays disabled. To revert, stop the host, choose **View only**, then start again. Requires writable `/dev/uinput`. Input can wake the panel and affects the TV, not a console connected by HDMI.
+- **Failure limit.** After five unexpected capture helper failures, reconnecting cannot start another helper. Check the cause before manually stopping and starting the host. The counter lasts for the host process.
+- **Compatibility.** The existing 32-bit capture binary needs GLIBC_2.38 symbols. The pipeline uses GStreamer appsrc properties introduced in 1.20 and the LG lxvideoenc plugin. An ARM64 kernel alone does not establish compatibility. Check those dependencies before trying older webOS versions. The new audio and control paths have only been tested offline.
 - **The TV must be on.** In standby the capture delivers no frames, so Moonlight connects but shows no video.
 - No mDNS on the TV: add the TV in Moonlight by IP address.
 - Bitrate is fixed per stream start (runtime bitrate changes apply on the next stream).

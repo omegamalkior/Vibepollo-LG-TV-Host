@@ -2,30 +2,65 @@
 <html><head><meta charset="utf-8"><title>Vibepollo Host</title>
 <style>
 body{background:#101418;color:#e8edf2;font-family:sans-serif;font-size:30px;margin:60px}
-h1{font-size:48px;margin:0 0 20px}pre{background:#1b222a;padding:20px;border-radius:10px;font-size:24px;white-space:pre-wrap}
+h1{font-size:48px;margin:0 0 20px}pre{background:#1b222a;padding:20px;border-radius:10px;font-size:24px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:32vh;overflow:auto}
 button{font-size:30px;padding:16px 32px;margin:10px 16px 10px 0;border-radius:10px;border:0;background:#2f81f7;color:#fff}
 button:focus{outline:4px solid #fff}.dim{color:#9aa7b4;font-size:24px}
 </style></head><body>
 <h1>Vibepollo Host</h1>
 <div class="dim">Streams this TV's screen to Moonlight. In Moonlight choose "Add PC" and enter this TV's IP address. Pair and configure from a PC browser at https://&lt;TV IP&gt;:47990</div>
-<p><button id="start">Start + autostart at boot</button><button id="stop">Stop</button><button id="remove">Remove autostart</button></p>
-<pre id="out">Checking…</pre>
+<p><button id="start">Start + autostart at boot</button><button id="stop">Stop</button><button id="remove">Remove autostart</button><button id="refresh">Refresh status</button></p>
+<div class="dim">Stop the host before changing controls. Start again to apply. Only allow trusted paired clients.</div>
+<p><button id="controls">Enable clicks + controller</button><button id="viewonly">View only</button></p>
+<pre id="out">Checkingâ€¦</pre>
 <script>
 var SH = '/media/developer/apps/usr/palm/applications/com.omegamalkior.vibepollo/vibepollo.sh';
-function exec(cmd, cb) {
-  var req = new XMLHttpRequest();
-  var bridge = new (window.PalmServiceBridge || window.WebOSServiceBridge)();
-  bridge.onservicecallback = function (msg) { try { cb(JSON.parse(msg)); } catch (e) { cb({error: String(e)}); } };
-  bridge.call('luna://org.webosbrew.hbchannel.service/exec', JSON.stringify({command: cmd}));
+var pending = null;
+function exec(cmd, cb, readOnly) {
+  // Only a new action can supersede a pending status query.
+  if (pending && (!pending.readOnly || readOnly)) return;
+  if (pending) clearTimeout(pending.timer);
+  var request = pending = {readOnly: !!readOnly};
+  document.getElementById('out').textContent = readOnly ? 'Checking host status...' :
+    'Command in progress. Wait for the result before choosing another action.';
+  function finish(message) {
+    if (pending !== request) return;
+    clearTimeout(request.timer);
+    pending = null;
+    cb(message);
+  }
+  function fail(reason) {
+    finish(reason + ' Host state unknown. Select Refresh status to check again.');
+  }
+  request.timer = setTimeout(function () { fail('Service timed out.'); }, 8000);
+  try {
+    var bridge = request.bridge = new (window.PalmServiceBridge || window.WebOSServiceBridge)();
+    bridge.onservicecallback = function (msg) {
+      if (pending !== request) return;
+      var r;
+      try { r = JSON.parse(msg); }
+      catch (e) { return fail('Invalid service reply.'); }
+      if (!r || r.returnValue === false || r.error || r.errorCode) return fail('Homebrew service request failed.');
+      if (typeof r.stdoutString !== 'string' || !r.stdoutString.trim() ||
+          (r.stderrString != null && typeof r.stderrString !== 'string')) {
+        return fail('Missing or invalid host status.');
+      }
+      finish(r.stdoutString + (r.stderrString || ''));
+    };
+    bridge.call('luna://org.webosbrew.hbchannel.service/exec', JSON.stringify({command: cmd}));
+  } catch (e) {
+    fail('Homebrew service unavailable.');
+  }
 }
-function show(r) {
-  document.getElementById('out').textContent = r.stdoutString !== undefined ? (r.stdoutString + (r.stderrString || '')) || 'done'
-    : 'Homebrew Channel root service not available: ' + JSON.stringify(r);
+function show(message) {
+  document.getElementById('out').textContent = message;
 }
-function status() { exec('sh ' + SH + ' status', show); }
+document.getElementById('refresh').onclick = status;
+function status() { exec('sh ' + SH + ' status', show, true); }
 document.getElementById('start').onclick = function () { exec('sh ' + SH + ' start; sleep 2; sh ' + SH + ' status', show); };
 document.getElementById('stop').onclick = function () { exec('sh ' + SH + ' stop; sh ' + SH + ' status', show); };
 document.getElementById('remove').onclick = function () { exec('sh ' + SH + ' remove; sh ' + SH + ' status', show); };
+document.getElementById('controls').onclick = function () { exec('sh ' + SH + ' controls', show); };
+document.getElementById('viewonly').onclick = function () { exec('sh ' + SH + ' viewonly', show); };
 document.getElementById('start').focus();
 status();
 </script></body></html>
