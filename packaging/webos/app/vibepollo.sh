@@ -1,16 +1,17 @@
 #!/bin/sh
 # Vibepollo host for rooted LG webOS TVs. Must run as root.
-#   vibepollo.sh setup   - register the capture helper on the luna bus, create config, install the boot hook
-#   vibepollo.sh start   - setup + start the server as a systemd transient unit (auto-restart)
+#   vibepollo.sh setup   - register the capture helper on the luna bus and create config
+#   vibepollo.sh start   - setup + start the server as a systemd transient unit, then arm autostart
 #   vibepollo.sh stop    - stop the server
 #   vibepollo.sh status  - show state
 #   vibepollo.sh remove  - stop and remove the boot hook + luna registration (keeps config)
-APP=/media/developer/apps/usr/palm/applications/com.omegamalkior.vibepollo
-DATA=/media/developer/vibepollo
-LS2=/var/luna-service2-dev
+APP=${VP_APP:-/media/developer/apps/usr/palm/applications/com.omegamalkior.vibepollo}
+DATA=${VP_DATA:-/media/developer/vibepollo}
+LS2=${VP_LS2:-/var/luna-service2-dev}
 ID=com.omegamalkior.vibepollo.vpcap
-HOOK=/var/lib/webosbrew/init.d/60-vibepollo
-UNIT=vibepollo
+INITD=${VP_INITD:-/var/lib/webosbrew/init.d}
+HOOK=${VP_HOOK:-$INITD/60-vibepollo}
+UNIT=${VP_UNIT:-vibepollo}
 
 setup() {
   chmod +x "$APP/bin/vibepollo" "$APP/bin/vpcap" "$APP/lib/ld-linux-aarch64.so.1" "$APP/vibepollo.sh" 2>/dev/null
@@ -48,8 +49,10 @@ controller = disabled
 CONF
   fi
   [ -f "$DATA/apps.json" ] || echo '{"apps":[{"name":"TV","image-path":"desktop.png"}]}' > "$DATA/apps.json"
+}
 
-  if [ -d /var/lib/webosbrew/init.d ]; then
+install_hook() {
+  if [ -d "$INITD" ]; then
     cat > "$HOOK" <<HOOKEOF
 #!/bin/sh
 # Vibepollo (Moonlight host) autostart. Remove with: $APP/vibepollo.sh remove
@@ -103,19 +106,31 @@ case "$1" in
   setup) setup ;;
   start)
     setup
-    systemctl is-active -q $UNIT || systemd-run --unit=$UNIT --collect \
-      -p Restart=always -p RestartSec=5 -p StartLimitIntervalSec=120 -p StartLimitBurst=5 -p LimitCORE=0 -p WorkingDirectory="$APP" \
-      "$APP/bin/vibepollo" "$DATA/sunshine.conf" >/dev/null 2>&1
+    if ! systemctl is-active -q "$UNIT"; then
+      if ! systemd-run --unit="$UNIT" --collect \
+        -p Restart=always -p RestartSec=5 -p StartLimitIntervalSec=120 -p StartLimitBurst=5 -p LimitCORE=0 -p WorkingDirectory="$APP" \
+        "$APP/bin/vibepollo" "$DATA/sunshine.conf" >>"$DATA/start.log" 2>&1; then
+        echo "Failed to launch $UNIT (see $DATA/start.log)." >&2
+        exit 1
+      fi
+    fi
+    if systemctl is-active -q "$UNIT"; then
+      install_hook
+    else
+      echo "Unit $UNIT is not active after launch (see $DATA/start.log)." >>"$DATA/start.log"
+      echo "Unit $UNIT failed to stay active (see $DATA/start.log)." >&2
+      exit 1
+    fi
     ;;
-  stop) systemctl stop $UNIT 2>/dev/null; killall vpcap 2>/dev/null; true ;;
+  stop) systemctl stop "$UNIT" 2>/dev/null; killall vpcap 2>/dev/null; true ;;
   status)
-    systemctl is-active $UNIT
+    systemctl is-active "$UNIT"
     pidof vibepollo vpcap
     grep -E '^[[:space:]]*(mouse|controller)[[:space:]]*=' "$DATA/sunshine.conf" 2>/dev/null
     L=$(ls -t "$DATA/sunshine.log" "$DATA"/logs/*.log 2>/dev/null | head -n 1); [ -n "$L" ] && tail -n 5 "$L"
     ;;
   remove)
-    systemctl stop $UNIT 2>/dev/null; killall vpcap 2>/dev/null
+    systemctl stop "$UNIT" 2>/dev/null; killall vpcap 2>/dev/null
     rm -f "$HOOK" "$LS2/roles.d/$ID.role.json" "$LS2/client-permissions.d/$ID.perm.json" "$LS2/manifests.d/$ID.json"
     ls-control scan-services >/dev/null 2>&1
     ;;

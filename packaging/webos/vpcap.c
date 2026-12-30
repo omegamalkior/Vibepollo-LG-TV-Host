@@ -96,8 +96,8 @@ static unsigned opt_bitrate = 20000000;
 static double opt_seconds = 0;
 static const char *opt_out = NULL;
 
-static volatile int g_quit = 0;
-static volatile int g_force_idr = 1;
+static volatile sig_atomic_t g_quit = 0;
+static volatile sig_atomic_t g_force_idr = 1;
 static pthread_mutex_t g_out_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_out_fd = 1;
 static GstElement *g_pipe, *g_src, *g_enc, *g_sink;
@@ -239,9 +239,11 @@ int main(int argc, char **argv) {
       case 'o': opt_out = optarg; break;
     }
   }
+  if (opt_fps < 1 || opt_fps > 60) { LOG("invalid fps %d", opt_fps); return 1; }
   if (opt_w > 1920) opt_w = 1920;
   if (opt_h > 1080) opt_h = 1080;
   opt_w &= ~15; opt_h &= ~1;
+  if (opt_w < 16 || opt_h < 2) { LOG("invalid size %dx%d", opt_w, opt_h); return 1; }
   if (opt_bitrate < 10000) opt_bitrate = 10000;
   if (opt_bitrate > 40000000) opt_bitrate = 40000000;
   signal(SIGPIPE, SIG_IGN); signal(SIGTERM, on_signal); signal(SIGINT, on_signal);
@@ -268,6 +270,9 @@ int main(int argc, char **argv) {
 
   // Encoder works on the capture size; keep it 16-aligned.
   int ew = cw & ~15, eh = ch & ~1;
+  if (ew < 16 || eh < 2) { LOG("invalid aligned size %dx%d", ew, eh); goto out_stop; }
+  size_t need_y = (size_t)(eh - 1) * (size_t)stride + (size_t)ew;
+  size_t need_uv = (size_t)(eh / 2 - 1) * (size_t)stride + (size_t)ew;
   if (build_pipeline(ew, eh)) goto out_stop;
   fprintf(stderr, "[vpcap] READY %dx%d\n", ew, eh);
 
@@ -285,7 +290,8 @@ int main(int argc, char **argv) {
     if (opt_seconds && now_us() - t0 > opt_seconds * 1e6) break;
     VT_BUF b = {0};
     r = vt_cur(drv, &b);
-    if (r || !b.a0 || !b.a1) {
+    if (r || !b.a0 || !b.a1 || b.s0 < 0 || b.s1 < 0 ||
+        (size_t)b.s0 < need_y || (size_t)b.s1 < need_uv) {
       if (r == 12 || r == 17) { LOG("capture lost (%d)", r); break; }
       usleep(5000); continue;
     }

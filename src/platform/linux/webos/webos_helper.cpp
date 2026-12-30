@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <poll.h>
 #include <spawn.h>
+#include <sys/eventfd.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -26,18 +27,44 @@ namespace platf::webos {
     constexpr std::size_t max_queued_units = 16;
     constexpr std::uint32_t max_unit_size = 16 * 1024 * 1024;
 
-    bool read_exact(int fd, void *buf, std::size_t n) {
+    bool set_nonblock(int fd) {
+      int flags = ::fcntl(fd, F_GETFL, 0);
+      return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    }
+
+    bool read_exact_or_stop(int fd, int stop_ev, void *buf, std::size_t n) {
       auto *p = static_cast<std::uint8_t *>(buf);
       while (n) {
-        auto r = ::read(fd, p, n);
-        if (r < 0 && errno == EINTR) {
-          continue;
-        }
-        if (r <= 0) {
+        pollfd pfds[2] {
+          {stop_ev, POLLIN, 0},
+          {fd, POLLIN, 0},
+        };
+        int pr = ::poll(pfds, 2, -1);
+        if (pr < 0) {
+          if (errno == EINTR) {
+            continue;
+          }
           return false;
         }
-        p += r;
-        n -= (std::size_t) r;
+        if (pfds[0].revents & (POLLIN | POLLERR | POLLNVAL)) {
+          return false;
+        }
+        if (pfds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+          auto r = ::read(fd, p, n);
+          if (r < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+              continue;
+            }
+            return false;
+          }
+          if (r == 0) {
+            return false;
+          }
+          p += r;
+          n -= (std::size_t) r;
+        } else if (pfds[1].revents & POLLNVAL) {
+          return false;
+        }
       }
       return true;
     }
@@ -66,9 +93,14 @@ namespace platf::webos {
   bool helper_t::start() {
     // request_idr() may write to vpcap after it exited; that must not kill the server.
     std::signal(SIGPIPE, SIG_IGN);
-    int in_pipe[2], out_pipe[2], err_pipe[2];
-    if (pipe2(in_pipe, O_CLOEXEC) || pipe2(out_pipe, O_CLOEXEC) || pipe2(err_pipe, O_CLOEXEC)) {
-      BOOST_LOG(error) << "webOS: pipe() failed: "sv << std::strerror(errno);
+    int in_pipe[2] {-1, -1}, out_pipe[2] {-1, -1}, err_pipe[2] {-1, -1};
+    int ev = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    if (ev < 0 || pipe2(in_pipe, O_CLOEXEC) || pipe2(out_pipe, O_CLOEXEC) || pipe2(err_pipe, O_CLOEXEC)) {
+      BOOST_LOG(error) << "webOS: pipe()/eventfd() failed: "sv << std::strerror(errno);
+      if (ev >= 0) ::close(ev);
+      for (int fd : {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], err_pipe[0], err_pipe[1]}) {
+        if (fd >= 0) ::close(fd);
+      }
       return false;
     }
 
@@ -116,12 +148,15 @@ namespace platf::webos {
     ::close(err_pipe[1]);
     if (rc != 0) {
       BOOST_LOG(error) << "webOS: could not start "sv << path << ": "sv << std::strerror(rc);
+      ::close(ev);
       ::close(in_pipe[1]);
       ::close(out_pipe[0]);
       ::close(err_pipe[0]);
       return false;
     }
 
+    set_nonblock(out_pipe[0]);
+    set_nonblock(err_pipe[0]);
     pid_ = pid;
     {
       std::lock_guard lg {in_mtx_};
@@ -129,6 +164,9 @@ namespace platf::webos {
     }
     out_fd_ = out_pipe[0];
     err_fd_ = err_pipe[0];
+    stop_ev_ = ev;
+    stream_width_.store(0, std::memory_order_relaxed);
+    stream_height_.store(0, std::memory_order_relaxed);
     {
       std::lock_guard lg {mtx_};
       alive_ = true;
@@ -183,6 +221,12 @@ namespace platf::webos {
         in_fd_ = -1;
       }
     }
+    // Wake both poll()-based reader threads BEFORE joining so a D-state vpcap
+    // or leaked child holding stdout/stderr open can never deadlock stop().
+    if (stop_ev_ >= 0) {
+      std::uint64_t one = 1;
+      [[maybe_unused]] auto ignored = ::write(stop_ev_, &one, sizeof one);
+    }
     if (reader_.joinable()) {
       reader_.join();
     }
@@ -196,6 +240,10 @@ namespace platf::webos {
     if (err_fd_ >= 0) {
       ::close(err_fd_);
       err_fd_ = -1;
+    }
+    if (stop_ev_ >= 0) {
+      ::close(stop_ev_);
+      stop_ev_ = -1;
     }
     std::lock_guard lg {mtx_};
     alive_ = false;
@@ -223,7 +271,7 @@ namespace platf::webos {
   void helper_t::reader_loop() {
     for (;;) {
       std::uint8_t hdr[20];
-      if (!read_exact(out_fd_, hdr, sizeof hdr)) {
+      if (!read_exact_or_stop(out_fd_, stop_ev_, hdr, sizeof hdr)) {
         break;
       }
       if (std::memcmp(hdr, "VPCF", 4) != 0) {
@@ -241,7 +289,7 @@ namespace platf::webos {
       }
       access_unit_t au;
       au.data.resize(size);
-      if (!read_exact(out_fd_, au.data.data(), size)) {
+      if (!read_exact_or_stop(out_fd_, stop_ev_, au.data.data(), size)) {
         break;
       }
       au.idr = flags & 1;
@@ -281,11 +329,34 @@ namespace platf::webos {
     std::string line;
     char buf[512];
     for (;;) {
-      auto r = ::read(err_fd_, buf, sizeof buf);
-      if (r < 0 && errno == EINTR) {
+      pollfd pfds[2] {
+        {stop_ev_, POLLIN, 0},
+        {err_fd_, POLLIN, 0},
+      };
+      int pr = ::poll(pfds, 2, -1);
+      if (pr < 0) {
+        if (errno == EINTR) {
+          continue;
+        }
+        break;
+      }
+      if (pfds[0].revents & (POLLIN | POLLERR | POLLNVAL)) {
+        break;
+      }
+      if (!(pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+        if (pfds[1].revents & POLLNVAL) {
+          break;
+        }
         continue;
       }
-      if (r <= 0) {
+      auto r = ::read(err_fd_, buf, sizeof buf);
+      if (r < 0) {
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        break;
+      }
+      if (r == 0) {
         break;
       }
       for (ssize_t i = 0; i < r; ++i) {
@@ -294,8 +365,8 @@ namespace platf::webos {
           if (line.starts_with("[vpcap]")) {
             int w, h;
             if (std::sscanf(line.c_str(), "[vpcap] READY %dx%d", &w, &h) == 2) {
-              stream_width_ = w;
-              stream_height_ = h;
+              stream_width_.store(w, std::memory_order_relaxed);
+              stream_height_.store(h, std::memory_order_relaxed);
             }
             BOOST_LOG(info) << "webOS: "sv << line;
           } else if (!line.empty()) {
