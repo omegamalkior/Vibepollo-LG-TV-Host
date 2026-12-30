@@ -9,13 +9,14 @@
 #include "webos.h"
 
 #include <algorithm>
-#include <cstdlib>
 #include <cerrno>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <poll.h>
-#include <spawn.h>
+#include <sys/eventfd.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -29,6 +30,77 @@ using namespace std::literals;
 namespace platf::webos {
 
   namespace {
+    bool set_nonblock(int fd) {
+      int flags = ::fcntl(fd, F_GETFL, 0);
+      return flags >= 0 && ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    }
+
+    pid_t spawn_audio_child(const char *path, char *const argv[], char *const envp[], int stdout_fd, int &err_out) {
+      int exec_err_pipe[2] {-1, -1};
+      if (pipe2(exec_err_pipe, O_CLOEXEC) != 0) {
+        err_out = errno;
+        return -1;
+      }
+      const pid_t parent_pid = ::getpid();
+      sigset_t empty;
+      sigemptyset(&empty);
+
+      pid_t pid = ::fork();
+      if (pid < 0) {
+        err_out = errno;
+        ::close(exec_err_pipe[0]);
+        ::close(exec_err_pipe[1]);
+        return -1;
+      }
+      if (pid == 0) {
+        ::close(exec_err_pipe[0]);
+        ::setpgid(0, 0);
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (::getppid() != parent_pid) {
+          ::_exit(127);
+        }
+        ::sigprocmask(SIG_SETMASK, &empty, nullptr);
+        ::signal(SIGTERM, SIG_DFL);
+        ::signal(SIGINT, SIG_DFL);
+        ::signal(SIGPIPE, SIG_DFL);
+        ::signal(SIGHUP, SIG_DFL);
+        int devnull = ::open("/dev/null", O_RDWR);
+        if (devnull >= 0) {
+          ::dup2(devnull, 0);
+          ::dup2(devnull, 2);
+          if (devnull > 2) {
+            ::close(devnull);
+          }
+        }
+        if (::dup2(stdout_fd, 1) < 0) {
+          int e = errno;
+          [[maybe_unused]] auto ignored = ::write(exec_err_pipe[1], &e, sizeof e);
+          ::_exit(127);
+        }
+        ::execve(path, argv, envp);
+        int e = errno;
+        [[maybe_unused]] auto ignored = ::write(exec_err_pipe[1], &e, sizeof e);
+        ::_exit(127);
+      }
+
+      ::setpgid(pid, pid);
+      ::close(exec_err_pipe[1]);
+      int child_err = 0;
+      ssize_t r = 0;
+      do {
+        r = ::read(exec_err_pipe[0], &child_err, sizeof child_err);
+      } while (r < 0 && errno == EINTR);
+      ::close(exec_err_pipe[0]);
+      if (r == sizeof child_err) {
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        err_out = child_err;
+        return -1;
+      }
+      err_out = 0;
+      return pid;
+    }
+
     class arecord_mic_t: public mic_t {
     public:
       arecord_mic_t(int channels, std::uint32_t sample_rate, std::uint32_t frame_size):
@@ -36,6 +108,7 @@ namespace platf::webos {
           sample_rate_ {sample_rate},
           frame_size_ {frame_size} {
         pcm_.resize(frame_size * 2);
+        stop_ev_ = ::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (auto env = std::getenv("VIBEPOLLO_WEBOS_AUDIO_DEV"); env && *env) {
           device_ = env;
         }
@@ -47,7 +120,15 @@ namespace platf::webos {
       }
 
       ~arecord_mic_t() override {
+        if (stop_ev_ >= 0) {
+          std::uint64_t one = 1;
+          [[maybe_unused]] auto ignored = ::write(stop_ev_, &one, sizeof one);
+        }
         stop();
+        if (stop_ev_ >= 0) {
+          ::close(stop_ev_);
+          stop_ev_ = -1;
+        }
       }
 
       capture_e sample(std::vector<float> &frame_buffer) override {
@@ -137,9 +218,14 @@ namespace platf::webos {
         std::size_t got = 0;
         const auto until = std::chrono::steady_clock::now() + 500ms;
         while (got < want) {
-          pollfd pfd {fd_, POLLIN, 0};
+          pollfd pfds[2] {
+            {stop_ev_, POLLIN, 0},
+            {fd_, POLLIN, 0},
+          };
+          const nfds_t nfds = stop_ev_ >= 0 ? 2 : 1;
+          pollfd *start_pfd = stop_ev_ >= 0 ? pfds : &pfds[1];
           const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - std::chrono::steady_clock::now());
-          int pr = left.count() > 0 ? ::poll(&pfd, 1, static_cast<int>(left.count())) : 0;
+          int pr = left.count() > 0 ? ::poll(start_pfd, nfds, static_cast<int>(left.count())) : 0;
           if (pr <= 0) {
             if (pr < 0 && errno == EINTR) {
               continue;
@@ -148,11 +234,20 @@ namespace platf::webos {
             stop();
             return false;
           }
+          if (stop_ev_ >= 0 && (pfds[0].revents & (POLLIN | POLLERR | POLLNVAL))) {
+            stop();
+            return false;
+          }
           auto r = ::read(fd_, p + got, want - got);
-          if (r <= 0) {
-            if (r < 0 && errno == EINTR) {
+          if (r < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
               continue;
             }
+            BOOST_LOG(warning) << "webOS audio: capture ended"sv;
+            stop();
+            return false;
+          }
+          if (r == 0) {
             BOOST_LOG(warning) << "webOS audio: capture ended"sv;
             stop();
             return false;
@@ -180,7 +275,8 @@ namespace platf::webos {
         }
         auto rate = std::to_string(sample_rate_);
         // Never use the system default recording device. Only monitor the named sink.
-        const char *path = monitor_ ? "/usr/bin/parec" : "/usr/bin/arecord";
+        const char *env_bin = monitor_ ? std::getenv("VIBEPOLLO_WEBOS_PAREC") : std::getenv("VIBEPOLLO_WEBOS_ARECORD");
+        const char *path = (env_bin && *env_bin) ? env_bin : (monitor_ ? "/usr/bin/parec" : "/usr/bin/arecord");
         std::vector<std::string> args;
         if (monitor_) {
           args = {"parec", "--server=unix:/var/run/pulse/native", "--device=" + dev,
@@ -194,11 +290,6 @@ namespace platf::webos {
           argv.push_back(arg.data());
         }
         argv.push_back(nullptr);
-        posix_spawn_file_actions_t fa;
-        posix_spawn_file_actions_init(&fa);
-        posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
-        posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
-        posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
         // TV-native binary: must not see our bundled libraries.
         std::vector<std::string> env_store;
         for (char **e = environ; e && *e; ++e) {
@@ -212,15 +303,15 @@ namespace platf::webos {
           envp.push_back(s.data());
         }
         envp.push_back(nullptr);
-        pid_t pid;
-        int rc = posix_spawn(&pid, path, &fa, nullptr, argv.data(), envp.data());
-        posix_spawn_file_actions_destroy(&fa);
+        int spawn_err = 0;
+        pid_t pid = spawn_audio_child(path, argv.data(), envp.data(), out_pipe[1], spawn_err);
         ::close(out_pipe[1]);
-        if (rc != 0) {
-          BOOST_LOG(warning) << "webOS audio: cannot start capture: "sv << std::strerror(rc);
+        if (pid < 0) {
+          BOOST_LOG(warning) << "webOS audio: cannot start capture: "sv << std::strerror(spawn_err);
           ::close(out_pipe[0]);
           return;
         }
+        set_nonblock(out_pipe[0]);
         pid_ = pid;
         fd_ = out_pipe[0];
         BOOST_LOG(info) << "webOS audio: capturing "sv << dev << " (S16LE "sv << sample_rate_ << " Hz stereo)"sv;
@@ -232,8 +323,10 @@ namespace platf::webos {
           fd_ = -1;
         }
         if (pid_ > 0) {
-          ::kill(pid_, SIGTERM);
-          const auto deadline = std::chrono::steady_clock::now() + 1s;
+          const pid_t pgid = pid_;
+          ::kill(-pgid, SIGTERM);
+          ::kill(pgid, SIGTERM);
+          const auto deadline = std::chrono::steady_clock::now() + 500ms;
           while (true) {
             int st = 0;
             pid_t w = ::waitpid(pid_, &st, WNOHANG);
@@ -245,8 +338,9 @@ namespace platf::webos {
             }
             if (std::chrono::steady_clock::now() >= deadline) {
               BOOST_LOG(warning) << "webOS audio: capture helper hung after SIGTERM, sending SIGKILL"sv;
-              ::kill(pid_, SIGKILL);
-              const auto kill_deadline = std::chrono::steady_clock::now() + 1s;
+              ::kill(-pgid, SIGKILL);
+              ::kill(pgid, SIGKILL);
+              const auto kill_deadline = std::chrono::steady_clock::now() + 500ms;
               while (std::chrono::steady_clock::now() < kill_deadline) {
                 w = ::waitpid(pid_, &st, WNOHANG);
                 if (w == pid_ || (w < 0 && errno == ECHILD)) {
@@ -268,13 +362,14 @@ namespace platf::webos {
       bool automatic_ = false, monitor_ = false, confirmed_ = false;
       bool was_confirmed_ = false, mixer_ever_read_ = false, mixer_failed_ = false;
       bool probed_monitor_ = false, returned_to_mixer_ = false;
-      std::uint64_t observed_ = 0, audible_ = 0;
       int channels_;
       std::uint32_t sample_rate_;
       std::uint32_t frame_size_;
       std::vector<std::int16_t> pcm_;
       pid_t pid_ = -1;
       int fd_ = -1;
+      int stop_ev_ = -1;
+      std::uint64_t observed_ = 0, audible_ = 0;
       std::chrono::steady_clock::time_point retry_at_;
     };
 

@@ -346,7 +346,11 @@ namespace platf::gamepad {
   }
 
   std::vector<supported_gamepad_t> &supported_gamepads(input_t *input) {
+#ifdef SUNSHINE_BUILD_WEBOS
+    if (!input || !config::input.controller) {
+#else
     if (!input) {
+#endif
       static std::vector gps {
         supported_gamepad_t {"auto", true, ""},
         supported_gamepad_t {"xone", false, ""},

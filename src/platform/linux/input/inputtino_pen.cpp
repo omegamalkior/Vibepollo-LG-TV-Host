@@ -61,6 +61,15 @@ namespace platf::pen {
         tilt_y = std::atan2(std::cos(-rotation_rads) * r, z) * 180.f / M_PI;
       }
 
+      if (pen.eventType == LI_TOUCH_EVENT_CANCEL_ALL || pen.eventType == LI_TOUCH_EVENT_CANCEL ||
+          pen.eventType == LI_TOUCH_EVENT_HOVER_LEAVE) {
+        (*raw->pen).set_btn(inputtino::PenTablet::PRIMARY, false);
+        (*raw->pen).set_btn(inputtino::PenTablet::SECONDARY, false);
+        (*raw->pen).set_btn(inputtino::PenTablet::TERTIARY, false);
+        (*raw->pen).place_tool(inputtino::PenTablet::SAME_AS_BEFORE, 0.0f, 0.0f, -1.0f, 1.0f, 0.0f, 0.0f);
+        return;
+      }
+
       bool is_touching = pen.eventType == LI_TOUCH_EVENT_DOWN || pen.eventType == LI_TOUCH_EVENT_MOVE;
 
       (*raw->pen).place_tool(tool, pen.x, pen.y, is_touching ? pen.pressureOrDistance : -1, is_touching ? -1 : pen.pressureOrDistance, tilt_x, tilt_y);

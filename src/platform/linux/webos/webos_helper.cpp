@@ -10,8 +10,8 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <poll.h>
-#include <spawn.h>
 #include <sys/eventfd.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -68,6 +68,77 @@ namespace platf::webos {
       }
       return true;
     }
+
+    /// Fork+exec helper that restores default unblocked signals, puts the child
+    /// in its own process group, and sets PR_SET_PDEATHSIG(SIGTERM) so a crashed
+    /// or SIGKILL'd parent never leaves orphaned helpers behind.
+    pid_t spawn_child_clean(
+      const char *path,
+      char *const argv[],
+      char *const envp[],
+      int stdin_fd,
+      int stdout_fd,
+      int stderr_fd,
+      int &err_out
+    ) {
+      int exec_err_pipe[2] {-1, -1};
+      if (pipe2(exec_err_pipe, O_CLOEXEC) != 0) {
+        err_out = errno;
+        return -1;
+      }
+      const pid_t parent_pid = ::getpid();
+      sigset_t empty;
+      sigemptyset(&empty);
+
+      pid_t pid = ::fork();
+      if (pid < 0) {
+        err_out = errno;
+        ::close(exec_err_pipe[0]);
+        ::close(exec_err_pipe[1]);
+        return -1;
+      }
+      if (pid == 0) {
+        // Async-signal-safe syscalls only until execve().
+        ::close(exec_err_pipe[0]);
+        ::setpgid(0, 0);
+        ::prctl(PR_SET_PDEATHSIG, SIGTERM);
+        if (::getppid() != parent_pid) {
+          ::_exit(127);
+        }
+        ::sigprocmask(SIG_SETMASK, &empty, nullptr);
+        ::signal(SIGTERM, SIG_DFL);
+        ::signal(SIGINT, SIG_DFL);
+        ::signal(SIGPIPE, SIG_DFL);
+        ::signal(SIGHUP, SIG_DFL);
+        if (::dup2(stdin_fd, 0) < 0 || ::dup2(stdout_fd, 1) < 0 || ::dup2(stderr_fd, 2) < 0) {
+          int e = errno;
+          [[maybe_unused]] auto ignored = ::write(exec_err_pipe[1], &e, sizeof e);
+          ::_exit(127);
+        }
+        ::execve(path, argv, envp);
+        int e = errno;
+        [[maybe_unused]] auto ignored = ::write(exec_err_pipe[1], &e, sizeof e);
+        ::_exit(127);
+      }
+
+      // Parent: ensure process group is set even before child schedules.
+      ::setpgid(pid, pid);
+      ::close(exec_err_pipe[1]);
+      int child_err = 0;
+      ssize_t r = 0;
+      do {
+        r = ::read(exec_err_pipe[0], &child_err, sizeof child_err);
+      } while (r < 0 && errno == EINTR);
+      ::close(exec_err_pipe[0]);
+      if (r == sizeof child_err) {
+        int st = 0;
+        while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        err_out = child_err;
+        return -1;
+      }
+      err_out = 0;
+      return pid;
+    }
   }  // namespace
 
   std::string helper_path() {
@@ -118,12 +189,6 @@ namespace platf::webos {
       nullptr
     };
 
-    posix_spawn_file_actions_t fa;
-    posix_spawn_file_actions_init(&fa);
-    posix_spawn_file_actions_adddup2(&fa, in_pipe[0], 0);
-    posix_spawn_file_actions_adddup2(&fa, out_pipe[1], 1);
-    posix_spawn_file_actions_adddup2(&fa, err_pipe[1], 2);
-
     // vpcap is a 32-bit binary that must use the TV's own loader and libraries,
     // so it must not inherit our bundled-library environment.
     std::vector<std::string> env_store;
@@ -140,14 +205,13 @@ namespace platf::webos {
     }
     envp.push_back(nullptr);
 
-    pid_t pid;
-    int rc = posix_spawn(&pid, path.c_str(), &fa, nullptr, argv.data(), envp.data());
-    posix_spawn_file_actions_destroy(&fa);
+    int spawn_err = 0;
+    pid_t pid = spawn_child_clean(path.c_str(), argv.data(), envp.data(), in_pipe[0], out_pipe[1], err_pipe[1], spawn_err);
     ::close(in_pipe[0]);
     ::close(out_pipe[1]);
     ::close(err_pipe[1]);
-    if (rc != 0) {
-      BOOST_LOG(error) << "webOS: could not start "sv << path << ": "sv << std::strerror(rc);
+    if (pid < 0) {
+      BOOST_LOG(error) << "webOS: could not start "sv << path << ": "sv << std::strerror(spawn_err);
       ::close(ev);
       ::close(in_pipe[1]);
       ::close(out_pipe[0]);
@@ -165,8 +229,6 @@ namespace platf::webos {
     out_fd_ = out_pipe[0];
     err_fd_ = err_pipe[0];
     stop_ev_ = ev;
-    stream_width_.store(0, std::memory_order_relaxed);
-    stream_height_.store(0, std::memory_order_relaxed);
     {
       std::lock_guard lg {mtx_};
       alive_ = true;
@@ -181,6 +243,7 @@ namespace platf::webos {
 
   void helper_t::stop() {
     if (pid_ > 0) {
+      const pid_t pgid = pid_;
       send("Q\n");
       auto reap_for = [&](std::chrono::milliseconds limit) {
         const auto deadline = std::chrono::steady_clock::now() + limit;
@@ -197,21 +260,27 @@ namespace platf::webos {
           if (std::chrono::steady_clock::now() >= deadline) {
             return false;
           }
-          std::this_thread::sleep_for(20ms);
+          std::this_thread::sleep_for(10ms);
         }
         return true;
       };
-      // Give vpcap a moment to release vtcapture cleanly, then force it with bounded waits.
-      if (!reap_for(1000ms) && pid_ > 0) {
-        ::kill(pid_, SIGTERM);
-        if (!reap_for(1000ms) && pid_ > 0) {
+      // Give vpcap a moment to release vtcapture cleanly, then escalate across its process group.
+      // Worst-case stop stays <= 1.5s so combined host shutdown stays well under index.html's 8s limit.
+      if (!reap_for(500ms) && pid_ > 0) {
+        ::kill(-pgid, SIGTERM);
+        ::kill(pgid, SIGTERM);
+        if (!reap_for(500ms) && pid_ > 0) {
           BOOST_LOG(warning) << "webOS: vpcap hung after SIGTERM, sending SIGKILL"sv;
-          ::kill(pid_, SIGKILL);
-          if (!reap_for(1000ms)) {
-            BOOST_LOG(error) << "webOS: vpcap did not exit within 1s after SIGKILL"sv;
+          ::kill(-pgid, SIGKILL);
+          ::kill(pgid, SIGKILL);
+          if (!reap_for(500ms)) {
+            BOOST_LOG(error) << "webOS: vpcap did not exit within 500ms after SIGKILL"sv;
           }
           pid_ = -1;
         }
+      } else {
+        // Ensure no stray grandchild survived in the child's process group.
+        ::kill(-pgid, SIGTERM);
       }
     }
     {
@@ -363,11 +432,6 @@ namespace platf::webos {
         if (buf[i] == '\n') {
           // vendor libraries print a lot of noise prefixed with '['; keep ours.
           if (line.starts_with("[vpcap]")) {
-            int w, h;
-            if (std::sscanf(line.c_str(), "[vpcap] READY %dx%d", &w, &h) == 2) {
-              stream_width_.store(w, std::memory_order_relaxed);
-              stream_height_.store(h, std::memory_order_relaxed);
-            }
             BOOST_LOG(info) << "webOS: "sv << line;
           } else if (!line.empty()) {
             BOOST_LOG(verbose) << "webOS vendor: "sv << line;

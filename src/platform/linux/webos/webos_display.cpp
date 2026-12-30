@@ -88,8 +88,10 @@ namespace platf::webos {
   }
 
   capture_e display_t::capture(const push_captured_image_cb_t &push_captured_image_cb, const pull_free_image_cb_t &pull_free_image_cb, bool *cursor) {
-    // Shared across display re-creations and client reconnects. A Stop/Start
-    // of the host clears the latch. A slow exit or a frame never earns retries.
+    // Shared across display re-creations and client reconnects. Rapid crash-loops
+    // trip the 5-failure latch (preserving Dec 8-9 TV reboot protection); sustained
+    // healthy streaming (>= 60s with delivered frames) resets the counter so spaced
+    // HDMI/standby transitions never permanently brick capture.
     static std::atomic_flag busy = ATOMIC_FLAG_INIT;
     if (busy.test_and_set(std::memory_order_acquire)) {
       return capture_e::error;
@@ -97,6 +99,8 @@ namespace platf::webos {
     auto release_capture = util::fail_guard([]() { busy.clear(std::memory_order_release); });
     static unsigned failures = 0;  // accessed only while holding busy
     constexpr unsigned limit = 5;
+    const auto reset_window = std::chrono::seconds {std::max(1, env_int("VIBEPOLLO_WEBOS_RESET_SEC", 60))};
+    const std::uint64_t min_healthy_frames = static_cast<std::uint64_t>(std::max(1, env_int("VIBEPOLLO_WEBOS_RESET_FRAMES", 60)));
     if (failures >= limit) {
       return capture_e::error;
     }
@@ -127,7 +131,8 @@ namespace platf::webos {
     });
 
     std::uint64_t seen = 0;
-    auto last_tick = std::chrono::steady_clock::now();
+    const auto stream_start = std::chrono::steady_clock::now();
+    auto last_tick = stream_start;
     while (true) {
       const auto produced = helper->wait_produced(seen, 200ms);
       if (!helper->running()) {
@@ -141,6 +146,10 @@ namespace platf::webos {
       }
       seen = produced;
       last_tick = now;
+      if (failures > 0 && seen >= min_healthy_frames && (now - stream_start) >= reset_window) {
+        BOOST_LOG(info) << "webOS: capture healthy for "sv << reset_window.count() << "s, resetting failure counter"sv;
+        failures = 0;
+      }
 
       std::shared_ptr<img_t> img;
       if (!pull_free_image_cb(img) || !img) {

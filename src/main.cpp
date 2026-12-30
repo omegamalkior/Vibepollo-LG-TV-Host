@@ -814,9 +814,15 @@ int main(int argc, char *argv[]) {
   reed_solomon_init();
   auto input_deinit_guard = input::init();
 
+#ifdef SUNSHINE_BUILD_WEBOS
+  if (config::input.controller && input::probe_gamepads()) {
+    BOOST_LOG(warning) << "No gamepad input is available"sv;
+  }
+#else
   if (input::probe_gamepads()) {
     BOOST_LOG(warning) << "No gamepad input is available"sv;
   }
+#endif
 
 #ifdef _WIN32
   const auto has_startup_stream_activity = [] {

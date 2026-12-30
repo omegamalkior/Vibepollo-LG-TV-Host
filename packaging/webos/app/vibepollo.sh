@@ -2,7 +2,7 @@
 # Vibepollo host for rooted LG webOS TVs. Must run as root.
 #   vibepollo.sh setup   - register the capture helper on the luna bus and create config
 #   vibepollo.sh start   - setup + start the server as a systemd transient unit, then arm autostart
-#   vibepollo.sh stop    - stop the server
+#   vibepollo.sh stop    - stop the server and reap any leftover helpers
 #   vibepollo.sh status  - show state
 #   vibepollo.sh remove  - stop and remove the boot hook + luna registration (keeps config)
 APP=${VP_APP:-/media/developer/apps/usr/palm/applications/com.omegamalkior.vibepollo}
@@ -12,6 +12,7 @@ ID=com.omegamalkior.vibepollo.vpcap
 INITD=${VP_INITD:-/var/lib/webosbrew/init.d}
 HOOK=${VP_HOOK:-$INITD/60-vibepollo}
 UNIT=${VP_UNIT:-vibepollo}
+SETTLE_TICKS=${VP_SETTLE_TICKS:-4}
 
 setup() {
   chmod +x "$APP/bin/vibepollo" "$APP/bin/vpcap" "$APP/lib/ld-linux-aarch64.so.1" "$APP/vibepollo.sh" 2>/dev/null
@@ -62,6 +63,13 @@ HOOKEOF
   fi
 }
 
+reap_helpers() {
+  killall vpcap 2>/dev/null || true
+  pkill -f "arecord.*hw:CARD=LGSIC" 2>/dev/null || true
+  pkill -f "parec.*pcm_output\.monitor" 2>/dev/null || true
+  true
+}
+
 # Explicit opt-in for paired clients. Never restart or change a running session.
 controls() (
   config="$DATA/sunshine.conf"
@@ -108,21 +116,35 @@ case "$1" in
     setup
     if ! systemctl is-active -q "$UNIT"; then
       if ! systemd-run --unit="$UNIT" --collect \
-        -p Restart=always -p RestartSec=5 -p StartLimitIntervalSec=120 -p StartLimitBurst=5 -p LimitCORE=0 -p WorkingDirectory="$APP" \
+        -p Restart=always -p RestartSec=5 -p StartLimitIntervalSec=120 -p StartLimitBurst=5 -p LimitCORE=0 -p KillMode=control-group -p TimeoutStopSec=4 -p WorkingDirectory="$APP" \
         "$APP/bin/vibepollo" "$DATA/sunshine.conf" >>"$DATA/start.log" 2>&1; then
         echo "Failed to launch $UNIT (see $DATA/start.log)." >&2
         exit 1
       fi
     fi
-    if systemctl is-active -q "$UNIT"; then
-      install_hook
-    else
-      echo "Unit $UNIT is not active after launch (see $DATA/start.log)." >>"$DATA/start.log"
-      echo "Unit $UNIT failed to stay active (see $DATA/start.log)." >&2
+    # Wait through a settle window so a fast crash-on-boot cannot arm 60-vibepollo.
+    i=0
+    while [ "$i" -lt "$SETTLE_TICKS" ]; do
+      sleep 0.5
+      if ! systemctl is-active -q "$UNIT"; then
+        echo "Unit $UNIT exited during startup settle window (see $DATA/start.log)." >>"$DATA/start.log"
+        echo "Unit $UNIT failed to stay active (see $DATA/start.log)." >&2
+        exit 1
+      fi
+      i=$((i + 1))
+    done
+    restarts=$(systemctl show "$UNIT" -p NRestarts --value 2>/dev/null || echo 0)
+    if [ "${restarts:-0}" != "0" ]; then
+      echo "Unit $UNIT restarted during startup (NRestarts=$restarts, see $DATA/start.log)." >>"$DATA/start.log"
+      echo "Unit $UNIT crashed on startup (see $DATA/start.log)." >&2
       exit 1
     fi
+    install_hook
     ;;
-  stop) systemctl stop "$UNIT" 2>/dev/null; killall vpcap 2>/dev/null; true ;;
+  stop)
+    systemctl stop "$UNIT" 2>/dev/null || true
+    reap_helpers
+    ;;
   status)
     systemctl is-active "$UNIT"
     pidof vibepollo vpcap
@@ -130,7 +152,8 @@ case "$1" in
     L=$(ls -t "$DATA/sunshine.log" "$DATA"/logs/*.log 2>/dev/null | head -n 1); [ -n "$L" ] && tail -n 5 "$L"
     ;;
   remove)
-    systemctl stop "$UNIT" 2>/dev/null; killall vpcap 2>/dev/null
+    systemctl stop "$UNIT" 2>/dev/null || true
+    reap_helpers
     rm -f "$HOOK" "$LS2/roles.d/$ID.role.json" "$LS2/client-permissions.d/$ID.perm.json" "$LS2/manifests.d/$ID.json"
     ls-control scan-services >/dev/null 2>&1
     ;;

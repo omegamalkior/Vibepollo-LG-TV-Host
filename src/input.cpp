@@ -2362,6 +2362,9 @@ namespace input {
 
     // Finish any in-flight packet on the single input worker, then release.
     // No producer may enqueue another press after the queue is sealed above.
+#ifdef SUNSHINE_BUILD_WEBOS
+    auto release_fut =
+#endif
     task_pool.push([input]() {
       task_pool.cancel(input->key_press_repeat_id);
       input->key_press_repeat_id = nullptr;
@@ -2399,6 +2402,9 @@ namespace input {
       input->accumulated_hscroll_delta = 0;
       BOOST_LOG(debug) << "Released disconnected client's keyboard, mouse, controllers, touch and pen input";
     });
+#ifdef SUNSHINE_BUILD_WEBOS
+    release_fut.wait_for(1s);
+#endif
   }
 
   class deinit_t: public platf::deinit_t {

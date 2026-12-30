@@ -9,7 +9,6 @@
  */
 #pragma once
 
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -63,14 +62,6 @@ namespace platf::webos {
       return params_;
     }
 
-    int stream_width() const {
-      return stream_width_.load(std::memory_order_relaxed);
-    }
-
-    int stream_height() const {
-      return stream_height_.load(std::memory_order_relaxed);
-    }
-
   private:
     void reader_loop();
     void stderr_loop();
@@ -90,8 +81,6 @@ namespace platf::webos {
     bool alive_ = false;
     bool need_idr_ = false;
     std::uint64_t produced_ = 0;
-    std::atomic<int> stream_width_ {0};
-    std::atomic<int> stream_height_ {0};
     std::mutex in_mtx_;  ///< guards in_fd_ across request_idr() and stop()
   };
 
