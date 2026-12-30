@@ -58,7 +58,23 @@ for f in "$OUT"/lib/*.so*; do aarch64-linux-gnu-strip --strip-unneeded "$f" 2>/d
 patchelf --set-interpreter "$PREFIX/lib/ld-linux-aarch64.so.1" --force-rpath --set-rpath "$PREFIX/lib" "$OUT/bin/vibepollo"
 
 # web UI + assets
-cp -r "$BLD/assets" "$OUT/assets"
+# CMake links the shaders to the source checkout. A literal copy would leave
+# a dangling build-machine path on the TV. Only materialize that asset link.
+asset_dir="$BLD/assets"
+if [ -n "$(find "$asset_dir" -type l ! -path "$asset_dir/shaders" -print -quit)" ]; then
+  echo "Unexpected symlink in web assets" >&2
+  exit 1
+fi
+if [ -L "$asset_dir/shaders" ]; then
+  shader_dir=$(realpath "$asset_dir/shaders")
+  case "$shader_dir" in
+    */src_assets/linux/assets/shaders) ;;
+    *) echo "Unexpected shader location" >&2; exit 1 ;;
+  esac
+  test -d "$shader_dir" && test -z "$(find "$shader_dir" -type l -print -quit)" ||
+    { echo "Cannot bundle the shader directory" >&2; exit 1; }
+fi
+cp -rL "$asset_dir" "$OUT/assets"
 # TV-native helper (32-bit); skipped when make-ipk.sh installs a freshly rebuilt model helper
 if [ "${VP_SKIP_VPCAP:-0}" != "1" ]; then
   cp "$HELPER_DIR/vpcap" "$OUT/bin/vpcap"

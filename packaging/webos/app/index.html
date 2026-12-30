@@ -8,8 +8,8 @@ button:focus{outline:4px solid #fff}.dim{color:#9aa7b4;font-size:24px}
 </style></head><body>
 <h1>Vibepollo Host</h1>
 <div class="dim">Streams this TV's screen to Moonlight. In Moonlight choose "Add PC" and enter this TV's IP address. Pair and configure from a PC browser at https://&lt;TV IP&gt;:47990</div>
-<p><button id="start">Start + autostart at boot</button><button id="stop">Stop</button><button id="remove">Remove autostart</button><button id="refresh">Refresh status</button></p>
-<div class="dim">Stop the host before changing controls. Start again to apply. Only allow trusted paired clients.</div>
+<p><button id="start">Start + autostart at boot</button><button id="stop">Stop host</button><button id="remove">Stop + remove autostart</button><button id="refresh">Refresh status</button></p>
+<div class="dim">Closing this panel leaves the host running. Stop host ends streaming until you start it again or the TV restarts. Stop before changing controls. Only allow trusted clients.</div>
 <p><button id="controls">Enable clicks + controller</button><button id="viewonly">View only</button></p>
 <pre id="out">Checking...</pre>
 <script>
@@ -31,7 +31,7 @@ function exec(cmd, cb, readOnly) {
   function fail(reason) {
     finish(reason + ' Host state unknown. Select Refresh status to check again.');
   }
-  request.timer = setTimeout(function () { fail('Service timed out.'); }, 8000);
+  request.timer = setTimeout(function () { fail('Service timed out.'); }, readOnly ? 8000 : 12000);
   try {
     var bridge = request.bridge = new (window.PalmServiceBridge || window.WebOSServiceBridge)();
     bridge.onservicecallback = function (msg) {
@@ -54,13 +54,13 @@ function exec(cmd, cb, readOnly) {
 function show(message) {
   document.getElementById('out').textContent = message;
 }
-document.getElementById('refresh').onclick = status;
-function status() { exec('sh ' + SH + ' status', show, true); }
-document.getElementById('start').onclick = function () { exec('sh ' + SH + ' start; sleep 2; sh ' + SH + ' status', show); };
-document.getElementById('stop').onclick = function () { exec('sh ' + SH + ' stop; sh ' + SH + ' status', show); };
-document.getElementById('remove').onclick = function () { exec('sh ' + SH + ' remove; sh ' + SH + ' status', show); };
-document.getElementById('controls').onclick = function () { exec('sh ' + SH + ' controls', show); };
-document.getElementById('viewonly').onclick = function () { exec('sh ' + SH + ' viewonly', show); };
+document.getElementById('refresh').onclick = refreshStatus;
+function refreshStatus() { exec('sh ' + SH + ' status', show, true); }
+document.getElementById('start').onclick = function () { exec('sh ' + SH + ' start 2>&1', show); };
+document.getElementById('stop').onclick = function () { exec('sh ' + SH + ' stop 2>&1', show); };
+document.getElementById('remove').onclick = function () { exec('sh ' + SH + ' remove 2>&1', show); };
+document.getElementById('controls').onclick = function () { exec('sh ' + SH + ' controls 2>&1', show); };
+document.getElementById('viewonly').onclick = function () { exec('sh ' + SH + ' viewonly 2>&1', show); };
 document.getElementById('start').focus();
-status();
+refreshStatus();
 </script></body></html>
