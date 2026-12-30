@@ -77,13 +77,13 @@ static uint64_t now_us(void) {
 }
 
 // ---- options ----
-static int opt_w = 1920, opt_h = 1080, opt_fps = 60, opt_dump = 2, opt_bench = 0;
+static int opt_w = 1920, opt_h = 1080, opt_fps = 60, opt_dump = 2, opt_bench = 0, opt_no_throttle = 0;
 static unsigned opt_bitrate = 20000000;
 static double opt_seconds = 0;
 static const char *opt_out = NULL;
 
 static volatile sig_atomic_t g_quit = 0;
-static volatile int g_force_idr = 1;
+static volatile sig_atomic_t g_force_idr = 1;
 static int g_out_fd = 1;
 #include <x264.h>
 static int write_all(int fd, const void *p, size_t n) {
@@ -101,9 +101,10 @@ static void on_signal(int s) { (void)s; g_quit = 1; }
 int main(int argc, char **argv) {
   static struct option lo[] = {
       {"width", 1, 0, 'w'}, {"height", 1, 0, 'h'}, {"fps", 1, 0, 'f'}, {"bitrate", 1, 0, 'b'},
-      {"dump", 1, 0, 'd'}, {"bench", 0, 0, 'B'}, {"seconds", 1, 0, 's'}, {"out", 1, 0, 'o'}, {0, 0, 0, 0}};
+      {"dump", 1, 0, 'd'}, {"bench", 0, 0, 'B'}, {"no-throttle", 0, 0, 'T'},
+      {"seconds", 1, 0, 's'}, {"out", 1, 0, 'o'}, {0, 0, 0, 0}};
   int c;
-  while ((c = getopt_long(argc, argv, "w:h:f:b:d:Bs:o:", lo, NULL)) != -1) {
+  while ((c = getopt_long(argc, argv, "w:h:f:b:d:BTs:o:", lo, NULL)) != -1) {
     switch (c) {
       case 'w': opt_w = atoi(optarg); break;
       case 'h': opt_h = atoi(optarg); break;
@@ -111,6 +112,7 @@ int main(int argc, char **argv) {
       case 'b': opt_bitrate = (unsigned)strtoul(optarg, 0, 10); break;
       case 'd': opt_dump = atoi(optarg); break;
       case 'B': opt_bench = 1; break;
+      case 'T': opt_no_throttle = 1; break;
       case 's': opt_seconds = atof(optarg); break;
       case 'o': opt_out = optarg; break;
     }
@@ -136,12 +138,14 @@ int main(int argc, char **argv) {
   if (r) { LOG("vtCapture_init=%d (11=permission denied, 17=busy)", r); vt_rel(drv); return 4; }
   VT_PROPS props = {opt_dump, {0, 0}, {(int16_t)opt_w, (int16_t)opt_h}, 3, opt_fps};
   if ((r = vt_pre(drv, client, &props))) { LOG("vtCapture_preprocess=%d", r); vt_fin(drv, client); vt_rel(drv); return 5; }
-  VT_PLANE pl;
+  VT_PLANE pl = {0};
   if ((r = vt_plane(drv, client, &pl))) { LOG("vtCapture_planeInfo=%d", r); goto out_post; }
   int cw = pl.plane.c, ch = pl.plane.d, stride = pl.stride;
   LOG("capture %dx%d stride %d (requested %dx%d @%d, dump %d)", cw, ch, stride, opt_w, opt_h, opt_fps, opt_dump);
   if (cw < 16 || ch < 2 || cw > 1920 || ch > 1080 || stride < cw || stride > 8192 ||
       (cw & 1) || (ch & 1)) { r = 6; goto out_post; }
+  size_t need_y = (size_t)(ch - 1) * (size_t)stride + (size_t)cw;
+  size_t need_uv = (size_t)(ch / 2 - 1) * (size_t)stride + (size_t)cw;
   if ((r = vt_proc(drv, client))) goto out_post;
 
   x264_param_t p;
@@ -188,14 +192,15 @@ int main(int argc, char **argv) {
     if (t < next) { usleep(next - t > 2000 ? 2000 : next - t); continue; }
     VT_BUF b = {0};
     int err = vt_cur(drv, &b);
-    if (err || !b.a0 || !b.a1) {
+    if (err || !b.a0 || !b.a1 || b.s0 < 0 || b.s1 < 0 ||
+        (size_t)b.s0 < need_y || (size_t)b.s1 < need_uv) {
       if (err == 12 || err == 17 || t - last_ok > 2000000) { r = 9; break; }
       usleep(5000);
       continue;
     }
     last_ok = t;
     int fresh = (b.a0 != last_buf);
-    if (!opt_bench && !fresh && !g_force_idr && last_push && (t - last_push) < 100000) {
+    if (!opt_no_throttle && !fresh && !g_force_idr && last_push && (t - last_push) < 100000) {
       usleep(2000);
       continue;
     }

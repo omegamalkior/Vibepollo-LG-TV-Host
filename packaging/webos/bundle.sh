@@ -5,8 +5,23 @@ set -euo pipefail
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 OUT=${1:?outdir}
 PREFIX=${2:?prefix on TV}
-BLD=${BLD:-$(cd "$(dirname "$0")/../.." && pwd)/build-webos}
-HERE=$(cd "$(dirname "$0")" && pwd)
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -d "$SCRIPT_DIR/app" ]; then
+  HELPER_DIR="$SCRIPT_DIR"
+  DEFAULT_BLD=$(cd "$SCRIPT_DIR/../.." && pwd)/build-webos
+else
+  HELPER_DIR=$(cd "$SCRIPT_DIR/.." && pwd)/helper
+  DEFAULT_BLD="$HOME/vp/build-aarch64"
+fi
+if [ -z "${BLD:-}" ]; then
+  if [ -x "$HOME/vp/build-aarch64/vibepollo" ]; then
+    BLD="$HOME/vp/build-aarch64"
+  else
+    BLD="$DEFAULT_BLD"
+  fi
+fi
+test -x "$BLD/vibepollo" || { echo "Missing vibepollo binary at $BLD/vibepollo (set BLD=...)" >&2; exit 1; }
+test -d "$BLD/assets" || { echo "Missing assets directory at $BLD/assets" >&2; exit 1; }
 SEARCH=(/usr/aarch64-linux-gnu/lib /usr/lib/aarch64-linux-gnu /lib/aarch64-linux-gnu /usr/lib/aarch64-linux-gnu/pulseaudio)
 
 rm -rf "$OUT"
@@ -44,7 +59,9 @@ patchelf --set-interpreter "$PREFIX/lib/ld-linux-aarch64.so.1" --force-rpath --s
 
 # web UI + assets
 cp -r "$BLD/assets" "$OUT/assets"
-# TV-native helper (32-bit)
-cp "$HERE/vpcap" "$OUT/bin/vpcap"
+# TV-native helper (32-bit); skipped when make-ipk.sh installs a freshly rebuilt model helper
+if [ "${VP_SKIP_VPCAP:-0}" != "1" ]; then
+  cp "$HELPER_DIR/vpcap" "$OUT/bin/vpcap"
+fi
 chmod +x "$OUT/bin/"*
 du -sh "$OUT"; ls "$OUT/lib" | wc -l
